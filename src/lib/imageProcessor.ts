@@ -1,7 +1,17 @@
 /**
  * Image Processor Module
  *
- * KNOWN LIMITATIONS AND DESIGN DECISIONS:
+ * ENCODING PIPELINE (browser / non-Electron):
+ *   JPEG, WebP and PNG are now encoded with the jsquash WASM encoders
+ *   (mozjpeg / libwebp / lossless PNG + oxipng), the same near-native quality
+ *   used by the desktop Sharp path. See wasmOptimization(). The canvas-based
+ *   methods below (highQualityOptimization / standardOptimization /
+ *   convertFormat / safariOptimizedCompression) remain only as fallbacks when
+ *   WASM encoding fails. In Electron the native Sharp path is used instead.
+ *   Note: PNG is encoded losslessly (no lossy palette quantization in-browser),
+ *   so the PNG quality slider still only affects oxipng compression effort.
+ *
+ * KNOWN LIMITATIONS AND DESIGN DECISIONS (apply to the canvas fallbacks):
  *
  * 1. PNG OPTIMIZATION:
  *    - PNG quality parameter is always set to 1.0 (lossless) regardless of user selection
@@ -57,6 +67,10 @@ import imageCompression from 'browser-image-compression';
 import JSZip from 'jszip';
 import piexif from 'piexifjs';
 import { encode as encodeAvif } from '@jsquash/avif';
+import { encode as encodeJpeg } from '@jsquash/jpeg';
+import { encode as encodeWebp } from '@jsquash/webp';
+import { encode as encodePng } from '@jsquash/png';
+import { optimise as optimisePng } from '@jsquash/oxipng';
 import { detectBrowser, getBrowserCapabilities } from './browserDetection';
 import { type CropArea } from '@/types/crop';
 import '@/types/electron.d.ts';
@@ -541,6 +555,17 @@ export class ImageProcessor {
       return await this.smartPngOptimization(file, options, onProgress);
     }
 
+    // Prefer the WASM (jsquash) encoders for JPEG/WebP — mozjpeg/libwebp give
+    // near-native quality, far better than the canvas encoder. Fall through to
+    // the canvas/library pipeline below if WASM encoding fails for any reason.
+    if (outputFormat === 'jpeg' || outputFormat === 'webp') {
+      try {
+        return await this.wasmOptimization(file, options, onProgress);
+      } catch (error) {
+        console.warn(`WASM ${outputFormat} encoding failed, falling back to canvas pipeline:`, error);
+      }
+    }
+
     // Prefer the worker-backed path whenever resize is requested on supported browsers.
     if (hasResizeConstraint && canUseWorkerPipeline) {
       return await this.standardOptimization(file, options, onProgress);
@@ -682,6 +707,102 @@ export class ImageProcessor {
 
       img.src = imageUrl;
     });
+  }
+
+  /**
+   * WASM (jsquash) optimization for JPEG, WebP and PNG.
+   *
+   * Uses the same near-native encoders as the desktop/Sharp path — mozjpeg for
+   * JPEG, libwebp for WebP, and lossless PNG + oxipng — instead of the browser's
+   * canvas encoder, which produces noticeably worse quality per byte. AVIF is
+   * handled separately by avifOptimization.
+   *
+   * Throws on failure so the caller can fall back to the canvas/library pipeline.
+   */
+  static async wasmOptimization(
+    file: File,
+    options: OptimizationOptions,
+    onProgress?: (progress: number) => void
+  ): Promise<File> {
+    if (options.format !== 'jpeg' && options.format !== 'webp' && options.format !== 'png') {
+      throw new Error(`wasmOptimization does not support format: ${options.format}`);
+    }
+
+    if (onProgress) onProgress(10);
+
+    const img = await this.loadImageFromFile(file, 'WASM encode');
+
+    let { width, height } = img;
+    if (options.maxWidthOrHeight && (width > options.maxWidthOrHeight || height > options.maxWidthOrHeight)) {
+      const ratio = Math.min(options.maxWidthOrHeight / width, options.maxWidthOrHeight / height);
+      width = Math.round(width * ratio);
+      height = Math.round(height * ratio);
+    }
+
+    this.assertValidCanvasSize(width, height, 'WASM encode');
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      throw new Error('Could not get canvas context');
+    }
+
+    canvas.width = width;
+    canvas.height = height;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    // JPEG has no alpha channel — flatten transparency onto white.
+    if (options.format === 'jpeg') {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, width, height);
+    }
+
+    ctx.drawImage(img, 0, 0, width, height);
+
+    if (onProgress) onProgress(35);
+    await this.yieldToMainThread();
+
+    const imageData = ctx.getImageData(0, 0, width, height);
+    if (onProgress) onProgress(45);
+
+    const quality = Math.max(1, Math.min(100, Math.round(options.quality * 100)));
+
+    let buffer: ArrayBuffer;
+    if (options.format === 'jpeg') {
+      buffer = await encodeJpeg(imageData, {
+        quality,
+        progressive: options.progressiveJpeg ?? true,
+        // 4:4:4 (full colour) at high quality, otherwise let mozjpeg subsample.
+        auto_subsample: quality < 85,
+        chroma_subsample: quality >= 85 ? 1 : 2
+      });
+    } else if (options.format === 'webp') {
+      buffer = options.losslessWebP
+        ? await encodeWebp(imageData, { lossless: 1, quality: 100, method: 6 })
+        : await encodeWebp(imageData, { quality, method: 6, alpha_quality: 100, use_sharp_yuv: 1 });
+    } else {
+      // PNG is lossless: encode then run oxipng to shrink it further.
+      const pngBuffer = await encodePng(imageData);
+      try {
+        buffer = await optimisePng(pngBuffer, { level: 3 });
+      } catch (error) {
+        console.warn('oxipng optimisation failed, using unoptimised PNG:', error);
+        buffer = pngBuffer;
+      }
+    }
+
+    if (onProgress) onProgress(95);
+
+    const fileName = this.generateFileName(file.name, options.format);
+    const optimizedFile = new File([buffer], fileName, {
+      type: this.getFileType(options.format)
+    });
+
+    console.log(`✅ WASM ${options.format.toUpperCase()} encoded: ${this.formatFileSize(optimizedFile.size)}`);
+
+    if (onProgress) onProgress(100);
+    return optimizedFile;
   }
 
   /**
@@ -899,7 +1020,27 @@ export class ImageProcessor {
   }
 
   /**
-   * Smart PNG optimization that prevents file size increases
+   * Encodes a file preferring the WASM (jsquash) encoders for jpeg/webp/png,
+   * falling back to the canvas pipeline if WASM encoding fails.
+   */
+  private static async encodePreferWasm(
+    file: File,
+    options: OptimizationOptions,
+    onProgress?: (progress: number) => void
+  ): Promise<File> {
+    if (options.format === 'jpeg' || options.format === 'webp' || options.format === 'png') {
+      try {
+        return await this.wasmOptimization(file, options, onProgress);
+      } catch (error) {
+        console.warn(`WASM ${options.format} encoding failed, falling back to canvas:`, error);
+      }
+    }
+    return await this.highQualityOptimization(file, options, onProgress);
+  }
+
+  /**
+   * Smart PNG optimization that prevents file size increases.
+   * Uses the WASM (lossless PNG + oxipng) encoder, falling back to canvas.
    */
   static async smartPngOptimization(
     file: File,
@@ -910,9 +1051,10 @@ export class ImageProcessor {
 
     if (onProgress) onProgress(10);
 
-    // If already PNG, use standard optimization
+    // If already PNG, re-optimize losslessly (oxipng). The top-level safeguard
+    // keeps the original bytes if the re-encode happens to be larger.
     if (inputFormat === 'png') {
-      return await this.highQualityOptimization(file, options, onProgress);
+      return await this.encodePreferWasm(file, options, onProgress);
     }
 
     // For non-PNG to PNG conversion, test the conversion first
@@ -920,7 +1062,7 @@ export class ImageProcessor {
 
     try {
       // Create a test conversion to check file size
-      const testConversion = await this.convertFormat(file, 'png', options.quality, false);
+      const testConversion = await this.encodePreferWasm(file, { ...options, format: 'png' }, onProgress);
 
       if (onProgress) onProgress(70);
 
@@ -938,7 +1080,7 @@ export class ImageProcessor {
 
         // Optimize in original format instead
         const optimizedOptions = { ...options, format: inputFormat as 'webp' | 'jpeg' | 'png' };
-        const result = await this.highQualityOptimization(file, optimizedOptions, onProgress);
+        const result = await this.encodePreferWasm(file, optimizedOptions, onProgress);
 
         if (onProgress) onProgress(100);
         return result;
