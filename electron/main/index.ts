@@ -79,34 +79,15 @@ function getTargetMimeType(format: OptimizeImageRequest['options']['format']): s
   }
 }
 
-function getFormatFromMetadata(format?: string): OptimizeImageRequest['options']['format'] | null {
-  switch (format) {
-    case 'jpeg':
-    case 'jpg':
-      return 'jpeg'
-    case 'png':
-      return 'png'
-    case 'webp':
-      return 'webp'
-    case 'avif':
-      return 'avif'
-    default:
-      return null
-  }
-}
-
 async function encodeWithSharp(
   inputBuffer: Buffer,
   options: OptimizeImageRequest['options']
 ): Promise<{ data: Buffer; info: sharp.OutputInfo }> {
   const metadata = await sharp(inputBuffer, { failOn: 'none', sequentialRead: true }).metadata()
-  const inputFormat = getFormatFromMetadata(metadata.format)
-  const originalSize = inputBuffer.byteLength
   const maxBytes = options.maxSizeMB ? Math.round(options.maxSizeMB * 1024 * 1024) : undefined
   const baseQuality = Math.max(1, Math.min(100, Math.round(options.quality * 100)))
   const candidateQualities = [baseQuality]
   const canIterateQuality = options.format !== 'png' && !(options.format === 'webp' && options.losslessWebP)
-  const shouldTargetSmallerOutput = !maxBytes && inputFormat === options.format
   const shouldResize = Boolean(
     options.maxWidthOrHeight &&
     metadata.width &&
@@ -114,7 +95,12 @@ async function encodeWithSharp(
     (metadata.width > options.maxWidthOrHeight || metadata.height > options.maxWidthOrHeight)
   )
 
-  if ((maxBytes || shouldTargetSmallerOutput) && canIterateQuality) {
+  // Only step the quality down to satisfy an explicit size target (maxSizeMB).
+  // We never degrade quality just to beat the original file size: when a
+  // same-format re-encode comes out larger, the renderer keeps the original
+  // bytes instead (see imageProcessor optimizeImage safeguard). This is what
+  // prevents the over-compression / visible quality loss.
+  if (maxBytes && canIterateQuality) {
     let nextQuality = baseQuality - 8
     while (nextQuality >= 35) {
       candidateQualities.push(nextQuality)
@@ -138,7 +124,7 @@ async function encodeWithSharp(
         fit: 'inside',
         withoutEnlargement: true,
         kernel: sharp.kernel.lanczos3
-      }).sharpen()
+      }).sharpen({ sigma: 0.6 })
     }
 
     if (options.preserveExif) {
@@ -151,7 +137,10 @@ async function encodeWithSharp(
           quality,
           mozjpeg: true,
           progressive: options.progressiveJpeg ?? true,
-          chromaSubsampling: quality >= 90 ? '4:4:4' : '4:2:0'
+          chromaSubsampling: quality >= 85 ? '4:4:4' : '4:2:0',
+          trellisQuantisation: true,
+          overshootDeringing: true,
+          optimiseScans: true
         })
         break
       case 'webp':
@@ -189,15 +178,12 @@ async function encodeWithSharp(
       bestResult = result
     }
 
-    if (maxBytes && result.data.byteLength <= maxBytes) {
+    if (!maxBytes) {
+      // No size target: honour exactly the quality the user asked for.
       return result
     }
 
-    if (shouldTargetSmallerOutput && result.data.byteLength < originalSize) {
-      return result
-    }
-
-    if (!maxBytes && !shouldTargetSmallerOutput) {
+    if (result.data.byteLength <= maxBytes) {
       return result
     }
   }

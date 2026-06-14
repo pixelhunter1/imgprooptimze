@@ -142,7 +142,7 @@ export default function OptimizationControls({
             onValueChange={([value]) => onOptionsChange({ ...options, quality: value })}
             min={0.1}
             max={1}
-            step={0.1}
+            step={0.05}
             className="w-full"
           >
             <SliderThumb />

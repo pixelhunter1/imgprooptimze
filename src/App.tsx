@@ -141,7 +141,7 @@ function App() {
     const caps = getBrowserCapabilities(browser);
     const defaults: OptimizationOptions = {
       format: caps.recommendedFormat,
-      quality: 0.8,
+      quality: 0.85,
       maxWidthOrHeight: undefined,
       preserveExif: false,
       progressiveJpeg: false,
