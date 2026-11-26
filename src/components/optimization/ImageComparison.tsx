@@ -99,10 +99,17 @@ export default function ImageComparison({
         }
     }, []);
 
-    // Pan Logic
-    const handlePanStart = (clientX: number, clientY: number) => {
-        if (!enableZoom) return;
-        dispatch({ type: 'PAN_START', clientX, clientY, positionX: position.x, positionY: position.y });
+    // Pressing on the image: pan only when zoomed in (there is nothing to pan at 100%);
+    // otherwise move the before/after divider to the pointer, like any comparison slider.
+    const canPan = enableZoom && scale > 1;
+    const handlePointerDown = (target: EventTarget, clientX: number, clientY: number) => {
+        if ((target as HTMLElement).closest('.slider-handle, .zoom-controls')) return;
+        if (canPan) {
+            dispatch({ type: 'PAN_START', clientX, clientY, positionX: position.x, positionY: position.y });
+            return;
+        }
+        setIsDraggingSlider(true);
+        handleSliderMove(clientX);
     };
 
     const handlePanMove = useCallback((clientX: number, clientY: number) => {
@@ -178,17 +185,10 @@ export default function ImageComparison({
             role="application"
             aria-label="Image comparison slider"
             tabIndex={0}
-            className={`relative w-full h-full select-none overflow-hidden group ${className} ${enableZoom ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''}`}
+            className={`relative w-full h-full select-none overflow-hidden group ${className} ${canPan ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-ew-resize'}`}
             onWheel={handleWheel}
-            onMouseDown={(e) => {
-                // If clicking the slider handle, don't pan
-                if ((e.target as HTMLElement).closest('.slider-handle')) return;
-                handlePanStart(e.clientX, e.clientY);
-            }}
-            onTouchStart={(e) => {
-                if ((e.target as HTMLElement).closest('.slider-handle')) return;
-                handlePanStart(e.touches[0].clientX, e.touches[0].clientY);
-            }}
+            onMouseDown={(e) => handlePointerDown(e.target, e.clientX, e.clientY)}
+            onTouchStart={(e) => handlePointerDown(e.target, e.touches[0].clientX, e.touches[0].clientY)}
         >
             {/* Optimized Image (Background - "After") */}
             <div
@@ -269,7 +269,7 @@ export default function ImageComparison({
 
             {/* Zoom Controls */}
             {enableZoom && (
-                <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-black/50 backdrop-blur-md p-1.5 rounded-full z-30 opacity-0 group-hover:opacity-100 transition-opacity">
+                <div className="zoom-controls absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-black/50 backdrop-blur-md p-1.5 rounded-full z-30 opacity-0 group-hover:opacity-100 transition-opacity">
                     <Button
                         variant="ghost"
                         size="icon"
