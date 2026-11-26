@@ -163,12 +163,11 @@ async function encodeWithSharp(
         })
         break
       case 'png':
+        // Lossless, like the web build (jsquash PNG + oxipng) and as the UI promises: no palette quantisation.
         pipeline = pipeline.png({
           compressionLevel: options.pngCompressionLevel ?? 6,
           progressive: false,
-          adaptiveFiltering: true,
-          palette: options.quality < 0.7,
-          quality: Math.max(60, quality)
+          adaptiveFiltering: true
         })
         break
     }
@@ -216,9 +215,18 @@ function createWindow(): void {
     mainWindow?.show()
   })
 
+  // Only real web/mail links leave the app; never file:// (e.g. a dropped image) or custom schemes.
+  const openIfSafe = (url: string): void => {
+    if (/^(https:|mailto:)/i.test(url)) shell.openExternal(url)
+  }
   mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+    openIfSafe(details.url)
     return { action: 'deny' }
+  })
+  // The window only ever shows the app itself.
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    event.preventDefault()
+    openIfSafe(url)
   })
 
   // Load the app

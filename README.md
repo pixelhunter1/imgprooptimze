@@ -21,7 +21,7 @@
 
 **Image Optimizer Pro** is a powerful, privacy-focused image optimization application that runs entirely on your device.
 
-> **No uploads. No servers. No data collection.** Your images never leave your computer.
+> **No uploads. No servers.** Your images never leave your computer.
 
 Available for **macOS**, **Windows**, **Linux**, and as a **Web App (PWA)**.
 
@@ -62,7 +62,7 @@ Available for **macOS**, **Windows**, **Linux**, and as a **Web App (PWA)**.
 
 ### Image Optimization
 - **Client-Side Processing** — All optimization happens locally on your device
-- **Multiple Formats** — Convert between WebP, JPEG, and PNG
+- **Multiple Formats** — Convert between WebP, AVIF, JPEG, and PNG
 - **Quality Presets** — Small (40%), Balanced (70%), High (90%), Maximum (100%)
 - **Smart Resizing** — Control max dimensions while preserving aspect ratio
 
@@ -84,9 +84,10 @@ Available for **macOS**, **Windows**, **Linux**, and as a **Web App (PWA)**.
 - **Statistics** — See exact file size reduction
 
 ### Privacy & Security
-- **100% Offline** — Works without internet connection
-- **Zero Tracking** — No analytics or telemetry
+- **Offline desktop app** — The desktop app works without internet; the web app needs a connection to load
+- **No image tracking** — The desktop app sends no telemetry; the web app counts anonymous page views (Vercel Analytics, no cookies) and never sees your images
 - **Local Only** — Images never uploaded anywhere
+- **Metadata removed by default** — EXIF (GPS, camera serial) is stripped unless you tick "Preserve EXIF" (JPEG only)
 - **Open Source** — Audit the code yourself
 
 ---

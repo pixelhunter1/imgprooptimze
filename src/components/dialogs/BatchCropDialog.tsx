@@ -9,7 +9,7 @@ import {
 } from '@/types/crop';
 
 // Style options type (same as CropEditor)
-type FrameStyle = 'none' | 'glass-light' | 'glass-dark' | 'inset-light' | 'inset-dark' | 'outline' | 'border' | 'liquid';
+import { drawFrame, type FrameStyle } from '@/lib/drawFrame';
 type ShadowStyle = 'none' | 'spread' | 'hug' | 'lg';
 
 export interface CropStyleOptions {
@@ -323,91 +323,7 @@ export default function BatchCropDialog({
     }
 
     // Step 5: Draw frame styles
-    if (frameStyle !== 'none') {
-      const bw = scaledBorderWidth;
-      const r = scaledRadius;
-
-      const drawRoundedRectPath = (x: number, y: number, w: number, h: number, radius: number) => {
-        ctx.beginPath();
-        if (radius > 0) {
-          ctx.roundRect(x, y, w, h, radius);
-        } else {
-          ctx.rect(x, y, w, h);
-        }
-      };
-
-      switch (frameStyle) {
-        case 'glass-light':
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(scaledPadding + bw/2, scaledPadding + bw/2, scaledOutW - bw, scaledOutH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          break;
-
-        case 'glass-dark':
-          ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(scaledPadding + bw/2, scaledPadding + bw/2, scaledOutW - bw, scaledOutH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          break;
-
-        case 'inset-light':
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.2)';
-          ctx.shadowBlur = bw * 1.5;
-          ctx.shadowOffsetX = bw * 0.5;
-          ctx.shadowOffsetY = bw * 0.5;
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(scaledPadding + bw/2, scaledPadding + bw/2, scaledOutW - bw, scaledOutH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-
-        case 'inset-dark':
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
-          ctx.shadowBlur = bw * 1.5;
-          ctx.shadowOffsetX = bw * 0.5;
-          ctx.shadowOffsetY = bw * 0.5;
-          ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(scaledPadding + bw/2, scaledPadding + bw/2, scaledOutW - bw, scaledOutH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-
-        case 'outline':
-          ctx.strokeStyle = borderColor;
-          ctx.lineWidth = 1;
-          drawRoundedRectPath(scaledPadding + 0.5, scaledPadding + 0.5, scaledOutW - 1, scaledOutH - 1, r);
-          ctx.stroke();
-          break;
-
-        case 'border':
-          ctx.strokeStyle = borderColor;
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(scaledPadding + bw/2, scaledPadding + bw/2, scaledOutW - bw, scaledOutH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          break;
-
-        case 'liquid': {
-          const liquidGradient = ctx.createLinearGradient(0, 0, displayW, displayH);
-          liquidGradient.addColorStop(0, '#f97316');
-          liquidGradient.addColorStop(0.5, '#eab308');
-          liquidGradient.addColorStop(1, '#f97316');
-          ctx.save();
-          ctx.shadowColor = '#f97316';
-          ctx.shadowBlur = bw * 2;
-          ctx.strokeStyle = liquidGradient;
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(scaledPadding + bw/2, scaledPadding + bw/2, scaledOutW - bw, scaledOutH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-        }
-      }
-    }
+    drawFrame(ctx, frameStyle, scaledPadding, scaledPadding, scaledOutW, scaledOutH, scaledRadius, scaledBorderWidth, borderColor);
 
     // Draw green border if no frame style
     if (frameStyle === 'none') {

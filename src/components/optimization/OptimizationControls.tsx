@@ -124,7 +124,7 @@ export default function OptimizationControls({
                 <strong className="text-blue-400">PNG Info:</strong> PNG is lossless - quality slider affects compression level, not visual quality.
               </p>
               <p className="text-[10px] text-blue-400/80 bg-blue-950/30 p-2 rounded border border-blue-900/30">
-                Smart PNG conversion: If PNG increases file size by more than 5%, original format will be kept automatically.
+                Smart PNG conversion: If PNG increases file size by more than 20%, original format will be kept automatically.
               </p>
             </div>
           )}

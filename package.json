@@ -37,8 +37,6 @@
     "electron:dist:all": "npm run electron:prepare:win && npm run electron:prepare:mac && npm run electron:prepare:linux && electron-vite build && electron-builder --mac --win --linux"
   },
   "dependencies": {
-    "@base-ui-components/react": "^1.0.0-beta.2",
-    "@electron-toolkit/preload": "^3.0.2",
     "@electron-toolkit/utils": "^4.0.0",
     "@emailjs/browser": "^4.4.1",
     "@jsquash/avif": "^2.1.1",
@@ -50,9 +48,7 @@
     "@radix-ui/react-slider": "^1.3.6",
     "@radix-ui/react-slot": "^1.2.3",
     "@tailwindcss/vite": "^4.1.12",
-    "@types/jszip": "^3.4.1",
     "@vercel/analytics": "^1.5.0",
-    "browser-image-compression": "^2.0.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "electron-log": "^5.4.3",
@@ -60,13 +56,11 @@
     "jszip": "^3.10.1",
     "lucide-react": "^0.542.0",
     "piexifjs": "^1.0.6",
-    "radix-ui": "^1.4.3",
     "react": "^19.1.4",
     "react-dom": "^19.1.4",
     "sharp": "^0.34.5",
     "tailwind-merge": "^3.3.1",
-    "tailwindcss": "^4.1.12",
-    "tailwindcss-animate": "^1.0.7"
+    "tailwindcss": "^4.1.12"
   },
   "optionalDependencies": {
     "@img/sharp-darwin-arm64": "0.34.5",

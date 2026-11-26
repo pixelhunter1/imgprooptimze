@@ -1,69 +1,12 @@
 /**
- * Image Processor Module
+ * Image Processor
  *
- * ENCODING PIPELINE (browser / non-Electron):
- *   JPEG, WebP and PNG are now encoded with the jsquash WASM encoders
- *   (mozjpeg / libwebp / lossless PNG + oxipng), the same near-native quality
- *   used by the desktop Sharp path. See wasmOptimization(). The canvas-based
- *   methods below (highQualityOptimization / standardOptimization /
- *   convertFormat / safariOptimizedCompression) remain only as fallbacks when
- *   WASM encoding fails. In Electron the native Sharp path is used instead.
- *   Note: PNG is encoded losslessly (no lossy palette quantization in-browser),
- *   so the PNG quality slider still only affects oxipng compression effort.
- *
- * KNOWN LIMITATIONS AND DESIGN DECISIONS (apply to the canvas fallbacks):
- *
- * 1. PNG OPTIMIZATION:
- *    - PNG quality parameter is always set to 1.0 (lossless) regardless of user selection
- *    - This is technically correct since PNG is lossless by nature
- *    - Canvas API doesn't provide true PNG compression (no pngquant/similar libraries)
- *    - Quality slider for PNG only affects whether to skip processing entirely
- *
- * 2. QUALITY MAPPING:
- *    - User-selected 100% quality is mapped to 90% internally to prevent file size increases
- *    - This is now transparent to users via UI notifications
- *    - Applies to JPEG and WebP, but not PNG
- *
- * 3. JPEG LIMITATIONS:
- *    - No progressive JPEG support (all JPEGs are baseline)
- *    - Progressive JPEGs would improve web loading performance
- *    - Could be added using canvas with additional processing
- *
- * 4. EXIF DATA:
- *    - All EXIF metadata is lost during optimization
- *    - This includes camera settings, GPS data, copyright info
- *    - Would require exif-js or piexifjs library to preserve
- *
- * 5. maxSizeMB LIMITATION:
- *    - Only applies when quality < 0.8 (see line 674)
- *    - This prevents aggressive compression at high quality
- *    - Not exposed in UI - internal optimization only
- *
- * 6. WEBP OPTIMIZATION:
- *    - No lossless WebP option available
- *    - Always uses lossy compression
- *    - No quality capping like JPEG (100% -> 90%)
- *
- * 7. PNG CONVERSION THRESHOLD:
- *    - Hard-coded 5% size increase threshold (line 491)
- *    - Not configurable by users
- *    - Could be made adaptive based on image characteristics
- *
- * 8. BROWSER COMPATIBILITY:
- *    - Safari has reduced quality cap (85%) and dimension limits (1600px)
- *    - Web Workers disabled for Safari due to stability issues
- *    - Uses canvas-only approach for Safari instead of hybrid
- *
- * FUTURE IMPROVEMENTS:
- * - Add progressive JPEG option
- * - Add EXIF preservation option
- * - Add lossless WebP option
- * - Add true PNG compression library (pngquant)
- * - Make PNG conversion threshold configurable
- * - Expose maxSizeMB in UI for user control
+ * Encoding: Electron uses Sharp in the main process (electron/main/index.ts); the browser uses the
+ * jsquash WASM encoders (mozjpeg, libwebp, AVIF, lossless PNG + oxipng), with a plain canvas encode
+ * only if WASM fails. optimizeImage() applies the same rules on both platforms: EXIF only in JPEG,
+ * smart PNG conversion, maxSizeMB target. PNG output is lossless on both.
  */
 
-import imageCompression from 'browser-image-compression';
 import JSZip from 'jszip';
 import piexif from 'piexifjs';
 import { encode as encodeAvif } from '@jsquash/avif';
@@ -71,8 +14,8 @@ import { encode as encodeJpeg } from '@jsquash/jpeg';
 import { encode as encodeWebp } from '@jsquash/webp';
 import { encode as encodePng } from '@jsquash/png';
 import { optimise as optimisePng } from '@jsquash/oxipng';
-import { detectBrowser, getBrowserCapabilities } from './browserDetection';
 import { type CropArea } from '@/types/crop';
+import { drawFrame, type FrameStyle } from './drawFrame';
 import '@/types/electron.d.ts';
 import {
   type ImageFormat,
@@ -113,8 +56,10 @@ type BatchValidationResult = BatchValidationResultType;
 
 const IMAGE_LOAD_TIMEOUT_MS = 15000;
 const CANVAS_BLOB_TIMEOUT_MS = 15000;
-const MAX_CANVAS_SIDE = 8192;
-const MAX_CANVAS_PIXELS = 40_000_000;
+// Desktop Chrome/Edge/Safari canvas limits, so big camera photos (e.g. 8500x5700) work like in Electron.
+// iOS Safari allows far less (about 16.7 MP) and fails with a visible error there.
+const MAX_CANVAS_SIDE = 16384;
+const MAX_CANVAS_PIXELS = 268_435_456;
 
 export interface ProcessedImage {
   id: string;
@@ -125,8 +70,8 @@ export interface ProcessedImage {
   compressionRatio: number;
   originalUrl: string;
   optimizedUrl: string;
-  format: string;
   quality: number;
+  uploadId?: string; // id of the upload it came from, so removal targets the right file
   customFilename?: string; // User-defined filename (without extension)
   optimizationOptions?: OptimizationOptions; // Store options used for re-optimization after crop
   // Snapshot of the pre-crop state so the user can restore the original
@@ -361,91 +306,56 @@ export class ImageProcessor {
     return croppedFile;
   }
 
-  /**
-   * Converts a data URL to a File object
-   * @param dataUrl The data URL string
-   * @param filename The filename for the resulting File
-   * @returns A File object
-   */
-  static dataUrlToFile(dataUrl: string, filename: string): File {
-    const arr = dataUrl.split(',');
-    const mime = arr[0].match(/:(.*?);/)?.[1] || 'image/png';
-    const bstr = atob(arr[1]);
-    let n = bstr.length;
-    const u8arr = new Uint8Array(n);
-    while (n--) {
-      u8arr[n] = bstr.charCodeAt(n);
+  // piexif works on JPEG "binary strings". Build them in chunks: byte-by-byte
+  // concatenation plus a base64 round trip is very slow on 20-30 MB photos.
+  private static async toBinaryString(file: File): Promise<string> {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      out += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     }
-    return new File([u8arr], filename, { type: mime });
+    return out;
   }
 
-  /**
-   * Extracts EXIF data from an image file
-   * @param file The image file
-   * @returns EXIF data as base64 string, or null if no EXIF data
-   */
+  private static fromBinaryString(binary: string, name: string, type: string): File {
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new File([bytes], name, { type });
+  }
+
+  /** EXIF of a JPEG as JSON, or null if it has none. */
   static async extractExifData(file: File): Promise<string | null> {
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      const dataUrl = btoa(
-        new Uint8Array(arrayBuffer).reduce((data, byte) => data + String.fromCharCode(byte), '')
-      );
-      const exifObj = piexif.load('data:image/jpeg;base64,' + dataUrl);
-
-      // Check if there's any EXIF data
-      if (Object.keys(exifObj).length === 0) {
-        return null;
-      }
-
-      return JSON.stringify(exifObj);
+      const exifObj = piexif.load(await this.toBinaryString(file));
+      return Object.keys(exifObj).length === 0 ? null : JSON.stringify(exifObj);
     } catch (error) {
       console.warn('Failed to extract EXIF data:', error);
       return null;
     }
   }
 
-  /**
-   * Inserts EXIF data into an optimized image
-   * @param optimizedFile The optimized image file
-   * @param exifDataJson EXIF data as JSON string
-   * @returns New file with EXIF data inserted
-   */
+  /** Writes EXIF (from extractExifData) into a JPEG; returns the input unchanged on failure. */
   static async insertExifData(optimizedFile: File, exifDataJson: string): Promise<File> {
     try {
-      const exifObj = JSON.parse(exifDataJson);
-      const arrayBuffer = await optimizedFile.arrayBuffer();
-      const dataUrl = btoa(
-        new Uint8Array(arrayBuffer).reduce((data, byte) => data + String.fromCharCode(byte), '')
-      );
-
-      const exifBytes = piexif.dump(exifObj);
-      const newDataUrl = piexif.insert(exifBytes, 'data:image/jpeg;base64,' + dataUrl);
-
-      // Convert data URL back to File
-      const base64Data = newDataUrl.split(',')[1];
-      const binaryString = atob(base64Data);
-      const bytes = new Uint8Array(binaryString.length);
-      for (let i = 0; i < binaryString.length; i++) {
-        bytes[i] = binaryString.charCodeAt(i);
-      }
-
-      return new File([bytes], optimizedFile.name, {
-        type: optimizedFile.type,
-      });
+      const exifBytes = piexif.dump(JSON.parse(exifDataJson));
+      const withExif = piexif.insert(exifBytes, await this.toBinaryString(optimizedFile));
+      return this.fromBinaryString(withExif, optimizedFile.name, optimizedFile.type);
     } catch (error) {
       console.warn('Failed to insert EXIF data:', error);
-      return optimizedFile; // Return original if insertion fails
+      return optimizedFile;
     }
   }
 
   /**
-   * Maps user-facing quality to internal processing quality
-   * This prevents file size increases at 100% quality by using 90% internally
+   * Removes the EXIF block (GPS, camera serial) from a JPEG without re-encoding.
+   * shortcut: only the EXIF segment goes; XMP location tags survive. Strip XMP too if users report it.
    */
-  static mapQualityForProcessing(userQuality: number): number {
-    // Return the exact quality requested by the user
-    // We no longer cap at 0.9 for 100% selection to ensure maximum quality
-    return userQuality;
+  static async stripJpegExif(file: File): Promise<File | null> {
+    try {
+      return this.fromBinaryString(piexif.remove(await this.toBinaryString(file)), file.name, file.type);
+    } catch {
+      return null; // not a JPEG piexif can parse
+    }
   }
 
   /**
@@ -457,7 +367,8 @@ export class ImageProcessor {
     const hasResizeConstraint = typeof options.maxWidthOrHeight === 'number' && options.maxWidthOrHeight > 0;
     const hasSizeLimit = typeof options.maxSizeMB === 'number' && options.maxSizeMB > 0;
 
-    if (inputFormat !== outputFormat || hasResizeConstraint || hasSizeLimit) {
+    // The untouched original still carries EXIF (GPS, camera serial); only hand it back if the user keeps metadata.
+    if (inputFormat !== outputFormat || hasResizeConstraint || hasSizeLimit || !options.preserveExif) {
       return false;
     }
 
@@ -492,98 +403,45 @@ export class ImageProcessor {
       compressionRatio: 0, // No compression applied
       originalUrl,
       optimizedUrl,
-      format: options.format,
       quality: options.quality,
     };
   }
 
-  /**
-   * Checks if an image needs to be resized based on maxWidthOrHeight constraint
-   */
-  static async checkIfResizeNeeded(file: File, maxWidthOrHeight?: number): Promise<boolean> {
-    if (!maxWidthOrHeight) {
-      return false;
-    }
-
-    return new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        const needsResize = img.width > maxWidthOrHeight || img.height > maxWidthOrHeight;
-        URL.revokeObjectURL(img.src);
-        resolve(needsResize);
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(img.src);
-        resolve(false); // If we can't load the image, assume no resize needed
-      };
-      img.src = URL.createObjectURL(file);
-    });
-  }
-
-  /**
-   * Selects the best optimization method based on format, quality, and browser capabilities
-   */
+  /** Browser encoder: jsquash WASM first, a plain canvas encode only if WASM fails. */
   static async selectOptimizationMethod(
     file: File,
     options: OptimizationOptions,
-    capabilities: ReturnType<typeof getBrowserCapabilities>,
     onProgress?: (progress: number) => void
   ): Promise<File> {
-    const outputFormat = options.format;
-    const isHighQuality = options.quality >= 0.9;
-    const isPngOutput = outputFormat === 'png';
-    const isAvifOutput = outputFormat === 'avif';
-    const hasResizeConstraint = typeof options.maxWidthOrHeight === 'number' && options.maxWidthOrHeight > 0;
-    const canUseWorkerPipeline =
-      capabilities.canUseWebWorkers &&
-      capabilities.compressionMethod !== 'canvas';
-
-    // AVIF encoding using jsquash (WASM-based). Falls back to WebP if the
-    // encoder fails (e.g. WASM not available, corrupt image, OOM).
-    if (isAvifOutput) {
+    if (options.format === 'avif') {
       try {
         return await this.avifOptimization(file, options, onProgress);
       } catch (error) {
         console.warn('AVIF encoding failed, falling back to WebP:', error);
-        const webpOptions: OptimizationOptions = { ...options, format: 'webp' };
-        return await this.selectOptimizationMethod(file, webpOptions, capabilities, onProgress);
+        return await this.selectOptimizationMethod(file, { ...options, format: 'webp' }, onProgress);
       }
     }
-
-    // Format-specific optimization strategy with size increase prevention
-    if (isPngOutput) {
-      return await this.smartPngOptimization(file, options, onProgress);
+    try {
+      return await this.wasmOptimization(file, options, onProgress);
+    } catch (error) {
+      console.warn(`WASM ${options.format} encoding failed, falling back to canvas:`, error);
+      return await this.canvasOptimization(file, options, onProgress);
     }
+  }
 
-    // Prefer the WASM (jsquash) encoders for JPEG/WebP — mozjpeg/libwebp give
-    // near-native quality, far better than the canvas encoder. Fall through to
-    // the canvas/library pipeline below if WASM encoding fails for any reason.
-    if (outputFormat === 'jpeg' || outputFormat === 'webp') {
-      try {
-        return await this.wasmOptimization(file, options, onProgress);
-      } catch (error) {
-        console.warn(`WASM ${outputFormat} encoding failed, falling back to canvas pipeline:`, error);
-      }
+  /** Browser encode honouring maxSizeMB the same way the Electron encoder does (quality -8 per step, floor 35). */
+  private static async encodeInBrowser(
+    file: File,
+    options: OptimizationOptions,
+    onProgress?: (progress: number) => void
+  ): Promise<File> {
+    let result = await this.selectOptimizationMethod(file, options, onProgress);
+    const maxBytes = options.maxSizeMB ? options.maxSizeMB * 1024 * 1024 : 0;
+    const lossy = options.format !== 'png' && !(options.format === 'webp' && options.losslessWebP);
+    for (let q = Math.round(options.quality * 100) - 8; lossy && maxBytes && result.size > maxBytes && q >= 35; q -= 8) {
+      result = await this.selectOptimizationMethod(file, { ...options, quality: q / 100 }, onProgress);
     }
-
-    // Prefer the worker-backed path whenever resize is requested on supported browsers.
-    if (hasResizeConstraint && canUseWorkerPipeline) {
-      return await this.standardOptimization(file, options, onProgress);
-    }
-
-    if (isHighQuality) {
-      return await this.highQualityOptimization(file, options, onProgress);
-    }
-
-    if (capabilities.compressionMethod === 'canvas') {
-      return await this.safariOptimizedCompression(file, options, onProgress);
-    }
-
-    if (canUseWorkerPipeline) {
-      return await this.standardOptimization(file, options, onProgress);
-    }
-
-    return await this.highQualityOptimization(file, options, onProgress);
+    return result;
   }
 
   /**
@@ -805,31 +663,14 @@ export class ImageProcessor {
     return optimizedFile;
   }
 
-  /**
-   * Applies browser-specific optimizations to options
-   */
-  static applyBrowserOptimizations(options: OptimizationOptions, capabilities: ReturnType<typeof getBrowserCapabilities>): OptimizationOptions {
-    const optimized = { ...options };
-
-    // Force format change if WebP not supported
-    if (!capabilities.canUseWebP && optimized.format === 'webp') {
-      optimized.format = capabilities.recommendedFormat;
-    }
-
-    return optimized;
-  }
-
-  /**
-   * Safari-optimized compression method
-   * Uses canvas-only approach to avoid Safari-specific issues
-   */
-  static async safariOptimizedCompression(
+  /** Plain canvas encode: last resort when the WASM encoders fail. */
+  static async canvasOptimization(
     file: File,
     options: OptimizationOptions,
     onProgress?: (progress: number) => void
   ): Promise<File> {
     if (onProgress) onProgress(10);
-    const img = await this.loadImageFromFile(file, 'Safari compression');
+    const img = await this.loadImageFromFile(file, 'Canvas encode');
     if (onProgress) onProgress(30);
 
     let { width, height } = img;
@@ -841,7 +682,7 @@ export class ImageProcessor {
       height = Math.round(height * ratio);
     }
 
-    this.assertValidCanvasSize(width, height, 'Safari compression');
+    this.assertValidCanvasSize(width, height, 'Canvas encode');
 
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
@@ -864,7 +705,7 @@ export class ImageProcessor {
       canvas,
       targetType,
       options.quality,
-      'Safari compression'
+      'Canvas encode'
     );
     const fileName = this.generateFileName(file.name, options.format);
     const compressedFile = this.createFileFromBlob(blob, fileName, targetType);
@@ -902,103 +743,63 @@ export class ImageProcessor {
     onProgress?: (progress: number) => void
   ): Promise<ProcessedImage> {
     try {
-      const canUseElectronOptimization = isElectron && !!window.electronAPI?.optimizeImage;
+      const useElectron = isElectron && !!window.electronAPI?.optimizeImage;
+      // EXIF is only offered for JPEG output; a flag left on from an earlier JPEG run must not
+      // carry GPS into WebP/PNG/AVIF (Sharp would keep it in Electron).
+      options = { ...options, preserveExif: options.preserveExif === true && options.format === 'jpeg' };
 
-      // Apply browser-specific optimizations first to get capabilities
-      const browserInfo = detectBrowser();
-      const capabilities = getBrowserCapabilities(browserInfo);
-
-      // Apply crop if specified
       let workingFile = file;
       if (options.cropArea) {
-        if (onProgress) onProgress(2);
-        console.log('✂️ Applying crop before optimization...');
+        onProgress?.(2);
         workingFile = await this.cropImage(file, options.cropArea);
-        if (onProgress) onProgress(5);
+        onProgress?.(5);
       }
+      const inputFormat = this.getFormatFromMimeType(workingFile.type);
 
-      // Extract EXIF data if preservation is enabled (JPEG/TIFF only)
-      let exifData: string | null = null;
-      if (!canUseElectronOptimization && options.preserveExif && (workingFile.type === 'image/jpeg' || workingFile.type === 'image/tiff')) {
-        exifData = await this.extractExifData(workingFile);
-        if (exifData) {
-          console.log('📸 EXIF data extracted successfully');
-        }
-      }
-
-      // Check if we can skip processing entirely
-      if (!canUseElectronOptimization && this.shouldSkipProcessing(workingFile, options)) {
-        if (onProgress) onProgress(100);
+      if (this.shouldSkipProcessing(workingFile, options)) {
+        onProgress?.(100);
         return this.createUnprocessedResult(workingFile, options);
       }
 
-      // Map quality for internal processing (100% -> 90% to prevent size increases)
-      const mappedQuality = this.mapQualityForProcessing(options.quality);
-      const processingOptions = {
-        ...options,
-        quality: mappedQuality
-      };
+      // Sharp keeps EXIF itself in Electron; the browser encoders drop it, so copy it back for JPEG.
+      const exifData = !useElectron && options.preserveExif && inputFormat === 'jpeg'
+        ? await this.extractExifData(workingFile)
+        : null;
 
-      // Log quality mapping for debugging
-      if (options.quality !== mappedQuality) {
-        console.log(`🎯 QUALITY MAPPING: User selected ${Math.round(options.quality * 100)}% → Processing with ${Math.round(mappedQuality * 100)}%`);
+      onProgress?.(5);
+      const encode = (opts: OptimizationOptions) => useElectron
+        ? this.nativeElectronOptimization(workingFile, opts, onProgress)
+        : this.encodeInBrowser(workingFile, opts, onProgress);
+
+      let finalFile = await encode(options);
+
+      // Smart PNG conversion (both platforms): a photo converted to PNG can grow several times;
+      // keep its own format when PNG is more than 20% larger.
+      if (options.format === 'png' && inputFormat !== 'png' && finalFile.size > workingFile.size * 1.2) {
+        finalFile = await encode({ ...options, format: inputFormat });
       }
 
-      // Apply browser-specific optimizations for actual processing
-      const optimizedOptions = this.applyBrowserOptimizations(processingOptions, capabilities);
-
-      if (onProgress) onProgress(5);
-
-      let finalFile: File;
-
-      if (canUseElectronOptimization) {
-        finalFile = await this.nativeElectronOptimization(workingFile, processingOptions, onProgress);
-      } else {
-        // Choose optimization method based on format, quality, and browser capabilities
-        finalFile = await this.selectOptimizationMethod(workingFile, optimizedOptions, capabilities, onProgress);
-      }
-
-      // Insert EXIF data back if it was extracted and output is JPEG
-      if (exifData && options.preserveExif && options.format === 'jpeg') {
+      if (exifData && finalFile.type === 'image/jpeg') {
         finalFile = await this.insertExifData(finalFile, exifData);
-        console.log('📸 EXIF data inserted successfully');
       }
 
-      // SAFEGUARD: If the "optimized" file is larger than the original, and we haven't changed format,
-      // it's better to keep the original file.
-      // Exception: If user specifically requested 100% quality, they might accept a size increase,
-      // but generally "optimization" implies size reduction.
-      // We'll be safe: if it's bigger and same format, keep original.
-      // Note: If crop was applied, we compare against the cropped file, not the original
-      const inputFormat = this.getFormatFromMimeType(workingFile.type);
-      if (finalFile.size > workingFile.size && inputFormat === options.format && !options.cropArea) {
-        console.log(`⚠️ Optimized file is larger (${this.formatFileSize(finalFile.size)} > ${this.formatFileSize(workingFile.size)}). Keeping original.`);
-        finalFile = workingFile;
-        // We also need to ensure the "optimized" URL points to the original
-        // This is handled below where we create URLs from finalFile
+      // SAFEGUARD: if the re-encode came out larger in the same format (as actually written, so smart PNG
+      // fallbacks count too), keep the original instead. Untouched only when the user keeps metadata: the
+      // original still carries EXIF (GPS, camera serial). If a crop was applied we compare against the cropped file.
+      const outputFormat = this.getFormatFromMimeType(finalFile.type);
+      if (finalFile.size > workingFile.size && inputFormat === outputFormat && !options.cropArea) {
+        if (options.preserveExif) {
+          finalFile = workingFile;
+        } else if (inputFormat === 'jpeg') {
+          // Keep the original's size and quality, minus its metadata. If stripping fails, keep the clean re-encode.
+          finalFile = (await this.stripJpegExif(workingFile)) ?? finalFile;
+        }
       }
 
-      // Calculate compression ratio
       const originalSize = file.size;
       const optimizedSize = finalFile.size;
-
-      // Fix compression ratio calculation for size increases
-      let compressionRatio: number;
-      if (optimizedSize <= originalSize) {
-        // Normal compression (file got smaller or same size)
-        compressionRatio = ((originalSize - optimizedSize) / originalSize) * 100;
-      } else {
-        // File got bigger - show as negative increase percentage
-        compressionRatio = -((optimizedSize - originalSize) / originalSize) * 100;
-      }
-
-
-
-      // Create URLs for preview
-      const originalUrl = URL.createObjectURL(file);
-      const optimizedUrl = URL.createObjectURL(finalFile);
-
-      // URLs created successfully
+      // Positive = smaller, negative = the file grew.
+      const compressionRatio = ((originalSize - optimizedSize) / originalSize) * 100;
 
       return {
         id: crypto.randomUUID(),
@@ -1007,396 +808,15 @@ export class ImageProcessor {
         originalSize,
         optimizedSize,
         compressionRatio,
-        originalUrl,
-        optimizedUrl,
-        format: options.format,
-        quality: options.quality, // Show original user-selected quality, not mapped quality
-        optimizationOptions: { ...options }, // Store options for re-optimization after crop
+        originalUrl: URL.createObjectURL(file),
+        optimizedUrl: URL.createObjectURL(finalFile),
+        quality: options.quality,
+        optimizationOptions: { ...options }, // reused when re-optimizing after a crop
       };
     } catch (error) {
       console.error('Image optimization failed:', error);
       throw new Error(`Failed to optimize image: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
-  }
-
-  /**
-   * Encodes a file preferring the WASM (jsquash) encoders for jpeg/webp/png,
-   * falling back to the canvas pipeline if WASM encoding fails.
-   */
-  private static async encodePreferWasm(
-    file: File,
-    options: OptimizationOptions,
-    onProgress?: (progress: number) => void
-  ): Promise<File> {
-    if (options.format === 'jpeg' || options.format === 'webp' || options.format === 'png') {
-      try {
-        return await this.wasmOptimization(file, options, onProgress);
-      } catch (error) {
-        console.warn(`WASM ${options.format} encoding failed, falling back to canvas:`, error);
-      }
-    }
-    return await this.highQualityOptimization(file, options, onProgress);
-  }
-
-  /**
-   * Smart PNG optimization that prevents file size increases.
-   * Uses the WASM (lossless PNG + oxipng) encoder, falling back to canvas.
-   */
-  static async smartPngOptimization(
-    file: File,
-    options: OptimizationOptions,
-    onProgress?: (progress: number) => void
-  ): Promise<File> {
-    const inputFormat = this.getFormatFromMimeType(file.type);
-
-    if (onProgress) onProgress(10);
-
-    // If already PNG, re-optimize losslessly (oxipng). The top-level safeguard
-    // keeps the original bytes if the re-encode happens to be larger.
-    if (inputFormat === 'png') {
-      return await this.encodePreferWasm(file, options, onProgress);
-    }
-
-    // For non-PNG to PNG conversion, test the conversion first
-    if (onProgress) onProgress(30);
-
-    try {
-      // Create a test conversion to check file size
-      const testConversion = await this.encodePreferWasm(file, { ...options, format: 'png' }, onProgress);
-
-      if (onProgress) onProgress(70);
-
-      // Compare file sizes
-      const originalSize = file.size;
-      const convertedSize = testConversion.size;
-      const sizeIncrease = ((convertedSize - originalSize) / originalSize) * 100;
-
-      console.log(`🔍 PNG CONVERSION CHECK: ${this.formatFileSize(originalSize)} → ${this.formatFileSize(convertedSize)} (${sizeIncrease > 0 ? '+' : ''}${sizeIncrease.toFixed(1)}%)`);
-
-      // If conversion increases file size by more than 20%, keep original format
-      // Reverted from 50% to 20% to avoid excessive size increases while still allowing some flexibility
-      if (sizeIncrease > 20) {
-        console.log(`⚠️ PNG conversion would increase size by ${sizeIncrease.toFixed(1)}%. Keeping original ${inputFormat.toUpperCase()} format.`);
-
-        // Optimize in original format instead
-        const optimizedOptions = { ...options, format: inputFormat as 'webp' | 'jpeg' | 'png' };
-        const result = await this.encodePreferWasm(file, optimizedOptions, onProgress);
-
-        if (onProgress) onProgress(100);
-        return result;
-      }
-
-      // Size increase is acceptable, return the PNG conversion
-      if (onProgress) onProgress(100);
-      return testConversion;
-
-    } catch (error) {
-      console.error('Error during PNG conversion test:', error);
-      // Fallback to original format optimization
-      const optimizedOptions = { ...options, format: inputFormat as 'webp' | 'jpeg' | 'png' };
-      return await this.highQualityOptimization(file, optimizedOptions, onProgress);
-    }
-  }
-
-  static async highQualityOptimization(
-    file: File,
-    options: OptimizationOptions,
-    onProgress?: (progress: number) => void
-  ): Promise<File> {
-    const inputFormat = this.getFormatFromMimeType(file.type);
-    const outputFormat = options.format;
-
-    if (onProgress) onProgress(10);
-
-    // Check if we need to resize the image
-    const needsResize = await this.checkIfResizeNeeded(file, options.maxWidthOrHeight);
-
-    // If the user requested maximum quality with no resize or file-size target, keep the original.
-    if (inputFormat === outputFormat &&
-      options.quality >= 1.0 &&
-      !needsResize &&
-      !options.maxSizeMB) {
-      if (onProgress) onProgress(100);
-      return file;
-    }
-
-    // For PNG: If same format, maximum quality, and no resize needed, return original
-    if (inputFormat === outputFormat &&
-      outputFormat === 'png' &&
-      options.quality >= 1.0 &&
-      !needsResize) {
-      if (onProgress) onProgress(100);
-      return file;
-    }
-
-    // For PNG output at high quality, be extra careful to avoid size increases
-    if (outputFormat === 'png' && options.quality >= 0.95) {
-      // If input is already PNG and no resize needed, return original
-      if (inputFormat === 'png' && !needsResize) {
-        if (onProgress) onProgress(100);
-        return file;
-      }
-    }
-
-    return new Promise((resolve, reject) => {
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      const img = new Image();
-
-      const imageUrl = URL.createObjectURL(file);
-
-      img.onload = async () => {
-        try {
-          // Clean up the temporary URL
-          URL.revokeObjectURL(imageUrl);
-
-          // Calculate dimensions respecting maxWidthOrHeight
-          let { width, height } = img;
-          if (options.maxWidthOrHeight) {
-            const maxDimension = options.maxWidthOrHeight;
-            if (width > maxDimension || height > maxDimension) {
-              const ratio = Math.min(maxDimension / width, maxDimension / height);
-              width = Math.round(width * ratio);
-              height = Math.round(height * ratio);
-            }
-          }
-
-          canvas.width = width;
-          canvas.height = height;
-
-          if (!ctx) {
-            reject(new Error('Could not get canvas context'));
-            return;
-          }
-
-          // Use high-quality rendering settings
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
-
-          // Format-specific background handling
-          if (outputFormat === 'jpeg') {
-            ctx.fillStyle = '#FFFFFF';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-          }
-
-          if (onProgress) onProgress(50);
-
-          await this.yieldToMainThread();
-
-          // Draw image with high quality
-          ctx.drawImage(img, 0, 0, width, height);
-
-          if (onProgress) onProgress(80);
-
-          // Format-specific quality handling
-          let finalQuality: number | undefined = options.quality;
-          if (outputFormat === 'png') {
-            // PNG is lossless, use 1.0 for best compression
-            finalQuality = 1.0;
-          } else if (outputFormat === 'webp' && options.losslessWebP) {
-            // Lossless WebP
-            finalQuality = undefined;
-          }
-
-          canvas.toBlob(
-            (blob) => {
-              if (!blob) {
-                reject(new Error('Failed to convert image format'));
-                return;
-              }
-
-              // Check if browser actually encoded in the requested format
-              const requestedType = this.getFileType(options.format);
-              const actualType = blob.type;
-
-              if (actualType !== requestedType) {
-                console.warn(`⚠️ ENCODING FAILED: Requested ${options.format.toUpperCase()} but got ${actualType}`);
-                console.warn(`Your browser cannot ENCODE ${options.format.toUpperCase()} - falling back to ${actualType}`);
-              }
-
-              const fileName = this.generateFileName(file.name, options.format);
-              const convertedFile = new File([blob], fileName, {
-                type: blob.type, // Use actual blob type
-              });
-
-              if (onProgress) onProgress(100);
-              resolve(convertedFile);
-            },
-            this.getFileType(options.format),
-            finalQuality
-          );
-        } catch (error) {
-          reject(error);
-        }
-      };
-
-      img.onerror = () => {
-        URL.revokeObjectURL(imageUrl);
-        reject(new Error('Failed to load image'));
-      };
-      img.src = imageUrl;
-    });
-  }
-
-  static async standardOptimization(
-    file: File,
-    options: OptimizationOptions,
-    onProgress?: (progress: number) => void
-  ): Promise<File> {
-    // Check browser capabilities for web worker support
-    const capabilities = getBrowserCapabilities();
-    const inputFormat = this.getFormatFromMimeType(file.type);
-
-    // For PNG format, use more conservative compression to avoid size increases
-    const isPngOutput = options.format === 'png';
-    const isPngInput = inputFormat === 'png';
-
-    // Configure compression options - prioritize quality over file size for better results
-    const compressionOptions: {
-      useWebWorker: boolean;
-      initialQuality: number;
-      onProgress?: (progress: number) => void;
-      maxWidthOrHeight?: number;
-      fileType?: string;
-      maxSizeMB?: number;
-    } = {
-      useWebWorker: capabilities.canUseWebWorkers, // Disable for Safari
-      initialQuality: options.quality,
-      onProgress: onProgress,
-    };
-
-    if (options.maxWidthOrHeight) {
-      compressionOptions.maxWidthOrHeight = options.maxWidthOrHeight;
-    }
-
-    if (options.format !== inputFormat) {
-      compressionOptions.fileType = this.getFileType(options.format);
-    }
-
-    // PNG-specific optimizations
-    if (isPngOutput || isPngInput) {
-      // For PNG, be more conservative with compression to avoid size increases
-      if (options.quality >= 0.9) {
-        // At high quality, skip browser-image-compression for PNG to avoid size increases
-        if (options.format === inputFormat) {
-          // Same format, just return original if high quality
-          return file;
-        } else {
-          // Different format, use direct conversion
-          return await this.convertFormat(file, options.format, options.quality, options.losslessWebP);
-        }
-      }
-    }
-
-    // Only add maxSizeMB if explicitly set (removed quality < 0.8 restriction)
-    // This allows users to control file size even at high quality
-    if (options.maxSizeMB) {
-      compressionOptions.maxSizeMB = options.maxSizeMB;
-    }
-
-    // Compress the image
-    const compressedFile = await imageCompression(file, compressionOptions);
-
-    // Avoid a second lossy encode if the library already returned the requested format.
-    if (options.format !== this.getFormatFromMimeType(compressedFile.type || file.type)) {
-      return await this.convertFormat(compressedFile, options.format, options.quality, options.losslessWebP);
-    }
-
-    return compressedFile;
-  }
-
-  static async convertFormat(
-    file: File,
-    targetFormat: 'webp' | 'jpeg' | 'png' | 'avif',
-    quality: number,
-    lossless?: boolean
-  ): Promise<File> {
-    // AVIF requires special encoding via jsquash (canvas.toBlob doesn't support AVIF)
-    if (targetFormat === 'avif') {
-      return await this.avifOptimization(file, { format: 'avif', quality });
-    }
-
-    return new Promise((resolve, reject) => {
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      const img = new Image();
-
-      const imageUrl = URL.createObjectURL(file);
-
-      img.onload = () => {
-        // Clean up the temporary URL
-        URL.revokeObjectURL(imageUrl);
-
-        canvas.width = img.width;
-        canvas.height = img.height;
-
-        if (!ctx) {
-          reject(new Error('Could not get canvas context'));
-          return;
-        }
-
-        // Enable high-quality image smoothing
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-
-        // Format-specific background handling
-        if (targetFormat === 'jpeg') {
-          // Only add white background for JPEG (which doesn't support transparency)
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-        }
-        // For PNG and WebP, preserve transparency by not adding background
-
-        ctx.drawImage(img, 0, 0);
-
-        // Format-specific quality handling
-        let finalQuality: number | undefined = quality;
-        if (targetFormat === 'png') {
-          // PNG is lossless, so quality parameter is ignored by most browsers
-          // Use 1.0 to ensure best compression without quality loss
-          finalQuality = 1.0;
-        } else if (targetFormat === 'webp' && lossless) {
-          // For lossless WebP, quality should be undefined or 1.0
-          finalQuality = undefined;
-        }
-
-        canvas.toBlob(
-          (blob) => {
-            if (!blob) {
-              reject(new Error('Failed to convert image format'));
-              return;
-            }
-
-            // IMPORTANT: Check if browser actually encoded in the requested format
-            const requestedType = this.getFileType(targetFormat);
-            const actualType = blob.type;
-
-            if (actualType !== requestedType) {
-              console.warn(`⚠️ ENCODING FAILED: Requested ${targetFormat.toUpperCase()} (${requestedType}) but got ${actualType}`);
-              console.warn(`This means your browser cannot ENCODE ${targetFormat.toUpperCase()} via Canvas API`);
-              console.warn(`File will be saved as the fallback format instead`);
-            } else {
-              console.log(`✅ Successfully encoded as ${targetFormat.toUpperCase()}`);
-            }
-
-            const fileName = this.generateFileName(file.name, targetFormat);
-            const convertedFile = new File([blob], fileName, {
-              type: blob.type, // Use actual blob type, not requested type
-            });
-
-            resolve(convertedFile);
-          },
-          this.getFileType(targetFormat),
-          finalQuality
-        );
-      };
-
-      img.onerror = () => {
-        URL.revokeObjectURL(imageUrl);
-        reject(new Error('Failed to load image'));
-      };
-      img.src = imageUrl;
-    });
   }
 
   static getFileType(format: ImageFormat): string {
@@ -1510,7 +930,8 @@ export class ImageProcessor {
    * @returns Final filename with extension (sanitized)
    */
   static getFinalFilename(processedImage: ProcessedImage): string {
-    const extension = this.getExtensionFromFormat(processedImage.format as 'webp' | 'jpeg' | 'png' | 'avif');
+    // Extension follows the real bytes: encoders may fall back (AVIF -> WebP, PNG -> original format).
+    const extension = this.getExtensionFromFormat(this.getFormatFromMimeType(processedImage.optimizedFile.type));
 
     let baseName: string;
     if (processedImage.customFilename) {
@@ -1634,7 +1055,7 @@ export class ImageProcessor {
       borderRadius: number;
       bgColor: string;
       shadow: 'none' | 'spread' | 'hug' | 'lg';
-      frameStyle: 'none' | 'glass-light' | 'glass-dark' | 'inset-light' | 'inset-dark' | 'outline' | 'border' | 'liquid';
+      frameStyle: FrameStyle;
       borderWidth: number;
       borderColor: string;
     }
@@ -1729,85 +1150,7 @@ export class ImageProcessor {
       ctx.restore();
     }
 
-    if (frameStyle !== 'none') {
-      const bw = safeBorderWidth;
-      const r = Math.min(safeBorderRadius, outW / 2, outH / 2);
-
-      const drawRoundedRectPath = (x: number, y: number, w: number, h: number, radius: number) => {
-        ctx.beginPath();
-        if (radius > 0) {
-          ctx.roundRect(x, y, w, h, radius);
-        } else {
-          ctx.rect(x, y, w, h);
-        }
-      };
-
-      switch (frameStyle) {
-        case 'glass-light':
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(safePadding + bw / 2, safePadding + bw / 2, outW - bw, outH - bw, Math.max(0, r - bw / 2));
-          ctx.stroke();
-          break;
-        case 'glass-dark':
-          ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(safePadding + bw / 2, safePadding + bw / 2, outW - bw, outH - bw, Math.max(0, r - bw / 2));
-          ctx.stroke();
-          break;
-        case 'inset-light':
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.2)';
-          ctx.shadowBlur = bw * 1.5;
-          ctx.shadowOffsetX = bw * 0.5;
-          ctx.shadowOffsetY = bw * 0.5;
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(safePadding + bw / 2, safePadding + bw / 2, outW - bw, outH - bw, Math.max(0, r - bw / 2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-        case 'inset-dark':
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
-          ctx.shadowBlur = bw * 1.5;
-          ctx.shadowOffsetX = bw * 0.5;
-          ctx.shadowOffsetY = bw * 0.5;
-          ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(safePadding + bw / 2, safePadding + bw / 2, outW - bw, outH - bw, Math.max(0, r - bw / 2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-        case 'outline':
-          ctx.strokeStyle = borderColor;
-          ctx.lineWidth = 1;
-          drawRoundedRectPath(safePadding + 0.5, safePadding + 0.5, outW - 1, outH - 1, r);
-          ctx.stroke();
-          break;
-        case 'border':
-          ctx.strokeStyle = borderColor;
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(safePadding + bw / 2, safePadding + bw / 2, outW - bw, outH - bw, Math.max(0, r - bw / 2));
-          ctx.stroke();
-          break;
-        case 'liquid': {
-          const liquidGradient = ctx.createLinearGradient(0, 0, finalW, finalH);
-          liquidGradient.addColorStop(0, '#f97316');
-          liquidGradient.addColorStop(0.5, '#eab308');
-          liquidGradient.addColorStop(1, '#f97316');
-          ctx.save();
-          ctx.shadowColor = '#f97316';
-          ctx.shadowBlur = bw * 2;
-          ctx.strokeStyle = liquidGradient;
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(safePadding + bw / 2, safePadding + bw / 2, outW - bw, outH - bw, Math.max(0, r - bw / 2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-        }
-      }
-    }
+    drawFrame(ctx, frameStyle, safePadding, safePadding, outW, outH, Math.min(safeBorderRadius, outW / 2, outH / 2), safeBorderWidth, borderColor);
 
     const blob = await this.canvasToBlobWithTimeout(canvas, 'image/png', 1.0, 'Styled batch crop');
     const croppedFile = this.createFileFromBlob(blob, file.name, 'image/png');

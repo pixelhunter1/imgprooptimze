@@ -83,32 +83,3 @@ export default function BrowserCompatibilityAlert({ onDismiss, className }: Brow
     </Alert>
   );
 }
-
-// Hook for browser compatibility
-export function useBrowserCompatibility() {
-  const [browserInfo, setBrowserInfo] = useState<BrowserInfo | null>(null);
-  const [capabilities, setCapabilities] = useState<ReturnType<typeof getBrowserCapabilities> | null>(null);
-
-  useEffect(() => {
-    const browser = detectBrowser();
-    const caps = getBrowserCapabilities(browser);
-    
-    setBrowserInfo(browser);
-    setCapabilities(caps);
-    
-    // Log browser info in development
-    if (import.meta.env.DEV) {
-      console.group('🌐 Browser Compatibility');
-      console.log('Browser:', browser.name, browser.version);
-      console.log('Capabilities:', caps);
-      console.groupEnd();
-    }
-  }, []);
-
-  return {
-    browserInfo,
-    capabilities,
-    needsCompatibilityMode: capabilities?.showCompatibilityWarning || false,
-    isReady: browserInfo !== null && capabilities !== null
-  };
-}

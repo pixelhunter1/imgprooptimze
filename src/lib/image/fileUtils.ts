@@ -47,7 +47,7 @@ export function sanitizeFilename(filename: string): string {
       .replace(/[\u0300-\u036f]/g, '')
       .replace(/[\u2013\u2014]/g, '-')
       .replace(/\s+/g, '-')
-      .replace(/[^a-z0-9-]/g, '')
+      .replace(/[^a-z0-9_-]/g, '') // keep '_' so batch numbering (name_001) survives
       .replace(/-+/g, '-')
       .replace(/^-+|-+$/g, '') || 'image'
   )

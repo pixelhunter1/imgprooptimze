@@ -27,7 +27,9 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
-    exclude: ['@jsquash/avif'],
+    // jsquash loads its .wasm via new URL(..., import.meta.url); pre-bundling breaks that path in dev
+    // and every encoder silently falls back to the canvas.
+    exclude: ['@jsquash/avif', '@jsquash/jpeg', '@jsquash/webp', '@jsquash/png', '@jsquash/oxipng'],
   },
   worker: {
     format: 'es',

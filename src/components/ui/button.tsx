@@ -338,4 +338,4 @@ function ButtonArrow({ icon: Icon = ChevronDown, className, ...props }: ButtonAr
   return <Icon data-slot="button-arrow" className={cn('ms-auto -me-1', className)} {...props} />;
 }
 
-export { Button, ButtonArrow, buttonVariants };
+export { Button, ButtonArrow };

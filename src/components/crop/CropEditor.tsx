@@ -2,6 +2,7 @@ import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react'
 import { createPortal } from 'react-dom';
 import { X, Check, RotateCcw, Move, Crop } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { drawFrame, type FrameStyle } from '@/lib/drawFrame';
 import {
   type CropArea,
   type SizePreset,
@@ -12,8 +13,7 @@ interface CropEditorProps {
   isOpen: boolean;
   onClose: () => void;
   imageUrl: string;
-  imageName: string;
-  onCropComplete: (cropArea: CropArea | null, croppedImageUrl: string, outputSize?: { width: number; height: number }) => void;
+  onCropComplete: (croppedImage: Blob) => void;
   initialCropArea?: CropArea | null;
 }
 
@@ -21,7 +21,6 @@ export default function CropEditor({
   isOpen,
   onClose,
   imageUrl,
-  imageName: _imageName,
   onCropComplete,
   initialCropArea,
 }: CropEditorProps) {
@@ -72,7 +71,6 @@ export default function CropEditor({
   const [hoverHandle, setHoverHandle] = useState<string | null>(null);
 
   // Frame style type (shots.so inspired)
-  type FrameStyle = 'none' | 'glass-light' | 'glass-dark' | 'inset-light' | 'inset-dark' | 'outline' | 'border' | 'liquid';
 
   // Style options (shots.so inspired)
   const [styleOptions, setStyleOptions] = useState({
@@ -511,110 +509,16 @@ export default function CropEditor({
       const bw = styleOptions.borderWidth * effectiveScale * 0.5;
       const r = Math.min(styleOptions.borderRadius * effectiveScale * 0.5, cropW / 2, cropH / 2);
 
-      // Helper to draw rounded rect path for preview
-      const drawPreviewRoundedRect = (x: number, y: number, w: number, h: number, radius: number) => {
+      if (styleOptions.frameStyle === 'none') {
+        // Preview only: green outline when no frame is selected.
+        ctx.strokeStyle = '#10b981';
+        ctx.lineWidth = 2;
         ctx.beginPath();
-        if (radius > 0) {
-          ctx.moveTo(x + radius, y);
-          ctx.lineTo(x + w - radius, y);
-          ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
-          ctx.lineTo(x + w, y + h - radius);
-          ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
-          ctx.lineTo(x + radius, y + h);
-          ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
-          ctx.lineTo(x, y + radius);
-          ctx.quadraticCurveTo(x, y, x + radius, y);
-          ctx.closePath();
-        } else {
-          ctx.rect(x, y, w, h);
-        }
-      };
-
-      // Draw frame style
-      switch (styleOptions.frameStyle) {
-        case 'none':
-          // Default green border when no effect selected
-          ctx.strokeStyle = '#10b981';
-          ctx.lineWidth = 2;
-          drawPreviewRoundedRect(cropX, cropY, cropW, cropH, r);
-          ctx.stroke();
-          break;
-
-        case 'glass-light':
-          // Glass Light: white semi-transparent border only
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
-          ctx.lineWidth = bw;
-          drawPreviewRoundedRect(cropX + bw/2, cropY + bw/2, cropW - bw, cropH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          break;
-
-        case 'glass-dark':
-          // Glass Dark: dark semi-transparent border only
-          ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
-          ctx.lineWidth = bw;
-          drawPreviewRoundedRect(cropX + bw/2, cropY + bw/2, cropW - bw, cropH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          break;
-
-        case 'inset-light':
-          // Inset Light: inner shadow effect
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.2)';
-          ctx.shadowBlur = bw * 1.5;
-          ctx.shadowOffsetX = bw * 0.5;
-          ctx.shadowOffsetY = bw * 0.5;
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
-          ctx.lineWidth = bw;
-          drawPreviewRoundedRect(cropX + bw/2, cropY + bw/2, cropW - bw, cropH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-
-        case 'inset-dark':
-          // Inset Dark: inner shadow effect
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
-          ctx.shadowBlur = bw * 1.5;
-          ctx.shadowOffsetX = bw * 0.5;
-          ctx.shadowOffsetY = bw * 0.5;
-          ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
-          ctx.lineWidth = bw;
-          drawPreviewRoundedRect(cropX + bw/2, cropY + bw/2, cropW - bw, cropH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-
-        case 'outline':
-          // Simple outline
-          ctx.strokeStyle = styleOptions.borderColor;
-          ctx.lineWidth = 1;
-          drawPreviewRoundedRect(cropX + 0.5, cropY + 0.5, cropW - 1, cropH - 1, r);
-          ctx.stroke();
-          break;
-
-        case 'border':
-          // Solid border
-          ctx.strokeStyle = styleOptions.borderColor;
-          ctx.lineWidth = bw;
-          drawPreviewRoundedRect(cropX + bw/2, cropY + bw/2, cropW - bw, cropH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          break;
-
-        case 'liquid':
-          // Liquid effect: gradient border with glow
-          const liquidGradient = ctx.createLinearGradient(cropX, cropY, cropX + cropW, cropY + cropH);
-          liquidGradient.addColorStop(0, '#f97316');
-          liquidGradient.addColorStop(0.5, '#eab308');
-          liquidGradient.addColorStop(1, '#f97316');
-          ctx.save();
-          ctx.shadowColor = '#f97316';
-          ctx.shadowBlur = bw * 3;
-          ctx.strokeStyle = liquidGradient;
-          ctx.lineWidth = bw;
-          drawPreviewRoundedRect(cropX + bw/2, cropY + bw/2, cropW - bw, cropH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          ctx.restore();
-          break;
+        if (r > 0) ctx.roundRect(cropX, cropY, cropW, cropH, r);
+        else ctx.rect(cropX, cropY, cropW, cropH);
+        ctx.stroke();
+      } else {
+        drawFrame(ctx, styleOptions.frameStyle, cropX, cropY, cropW, cropH, r, bw, styleOptions.borderColor);
       }
 
       // Draw snap guide lines when active
@@ -1092,7 +996,7 @@ export default function CropEditor({
 
       setCropArea({ ...cropArea, x: nx, y: ny });
     } else if (isResizing && resizeHandle) {
-      let nc = { ...cropArea };
+      const nc = { ...cropArea };
       const dx = x - dragStart.x;
       const dy = y - dragStart.y;
 
@@ -1393,109 +1297,17 @@ export default function CropEditor({
     }
 
     // Step 5: Draw frame styles (shots.so style)
-    if (styleOptions.frameStyle !== 'none') {
-      // Reset clip to draw border on top
-      ctx.restore();
-      ctx.save();
+    drawFrame(
+      ctx, styleOptions.frameStyle, padding, padding, outW, outH,
+      Math.min(borderRadius, outW / 2, outH / 2), styleOptions.borderWidth, styleOptions.borderColor
+    );
 
-      const bw = styleOptions.borderWidth;
-      const r = Math.min(borderRadius, outW / 2, outH / 2);
-
-      // Helper to draw rounded rect path
-      const drawRoundedRectPath = (x: number, y: number, w: number, h: number, radius: number) => {
-        ctx.beginPath();
-        if (radius > 0) {
-          ctx.roundRect(x, y, w, h, radius);
-        } else {
-          ctx.rect(x, y, w, h);
-        }
-      };
-
-      switch (styleOptions.frameStyle) {
-        case 'glass-light':
-          // Glass Light: white semi-transparent border only
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(padding + bw/2, padding + bw/2, outW - bw, outH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          break;
-
-        case 'glass-dark':
-          // Glass Dark: dark semi-transparent border only
-          ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(padding + bw/2, padding + bw/2, outW - bw, outH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          break;
-
-        case 'inset-light':
-          // Inset Light: inner shadow effect (light version)
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.2)';
-          ctx.shadowBlur = bw * 1.5;
-          ctx.shadowOffsetX = bw * 0.5;
-          ctx.shadowOffsetY = bw * 0.5;
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(padding + bw/2, padding + bw/2, outW - bw, outH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-
-        case 'inset-dark':
-          // Inset Dark: inner shadow effect (dark version)
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
-          ctx.shadowBlur = bw * 1.5;
-          ctx.shadowOffsetX = bw * 0.5;
-          ctx.shadowOffsetY = bw * 0.5;
-          ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(padding + bw/2, padding + bw/2, outW - bw, outH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-
-        case 'outline':
-          // Simple thin outline (always 1px)
-          ctx.strokeStyle = styleOptions.borderColor;
-          ctx.lineWidth = 1;
-          drawRoundedRectPath(padding + 0.5, padding + 0.5, outW - 1, outH - 1, r);
-          ctx.stroke();
-          break;
-
-        case 'border':
-          // Solid border with configurable width
-          ctx.strokeStyle = styleOptions.borderColor;
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(padding + bw/2, padding + bw/2, outW - bw, outH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          break;
-
-        case 'liquid':
-          // Liquid effect: gradient border with glow
-          const liquidGradient = ctx.createLinearGradient(0, 0, finalW, finalH);
-          liquidGradient.addColorStop(0, '#f97316');
-          liquidGradient.addColorStop(0.5, '#eab308');
-          liquidGradient.addColorStop(1, '#f97316');
-          ctx.save();
-          ctx.shadowColor = '#f97316';
-          ctx.shadowBlur = bw * 2;
-          ctx.strokeStyle = liquidGradient;
-          ctx.lineWidth = bw;
-          drawRoundedRectPath(padding + bw/2, padding + bw/2, outW - bw, outH - bw, Math.max(0, r - bw/2));
-          ctx.stroke();
-          ctx.restore();
-          break;
-      }
-
-      ctx.restore();
-    }
-
-    // Export
-    const url = canvas.toDataURL('image/png', 1.0);
-    onCropComplete(dragMode === 'crop' ? cropArea : null, url, { width: finalW, height: finalH });
-    onClose();
+    // toBlob avoids the base64 data-URL round trip (about 3x the memory on large crops).
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      onCropComplete(blob);
+      onClose();
+    }, 'image/png');
   }, [cropArea, selectedSize, dragMode, imageTransform, styleOptions, onCropComplete, onClose]);
 
   // Escape

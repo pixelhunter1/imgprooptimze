@@ -68,7 +68,8 @@ export function detectBrowser(): BrowserInfo {
   }
 
   // Feature detection
-  const supportsWebP = checkWebPSupport();
+  // WebP is encoded by jsquash (WASM), not the canvas, so it works wherever WASM does (Safari included).
+  const supportsWebP = typeof WebAssembly === 'object';
   const supportsWebWorkers = typeof Worker !== 'undefined';
   const supportsOffscreenCanvas = typeof OffscreenCanvas !== 'undefined';
 
@@ -92,21 +93,6 @@ export function detectBrowser(): BrowserInfo {
     hasCompressionIssues
   };
 }
-
-/**
- * Checks WebP support using canvas
- */
-function checkWebPSupport(): boolean {
-  try {
-    const canvas = document.createElement('canvas');
-    canvas.width = 1;
-    canvas.height = 1;
-    return canvas.toDataURL('image/webp').indexOf('data:image/webp') === 0;
-  } catch {
-    return false;
-  }
-}
-
 
 /**
  * Gets browser capabilities and recommendations

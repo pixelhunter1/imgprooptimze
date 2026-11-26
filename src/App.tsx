@@ -15,11 +15,12 @@ import BatchCropDialog, { type CropStyleOptions, type BatchCropResult } from '@/
 import ResetProjectDialog from '@/components/dialogs/ResetProjectDialog';
 import { type SizePreset } from '@/types/crop';
 import InstallButton from '@/components/pwa/InstallButton';
-import BrowserCompatibilityAlert, { useBrowserCompatibility } from '@/components/browser/BrowserCompatibilityAlert';
+import BrowserCompatibilityAlert from '@/components/browser/BrowserCompatibilityAlert';
 import FloatingSupport from '@/components/support/FloatingSupport';
 import UpdateNotification from '@/components/updates/UpdateNotification';
 import VersionDisplay from '@/components/updates/VersionDisplay';
 import { Button } from '@/components/ui/button';
+import { Alert, AlertContent, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import OwnerNotice from '@/components/OwnerNotice';
 import { ImageProcessor, type OptimizationOptions, type ProcessedImage, type FileValidationResult } from '@/lib/imageProcessor';
 import { detectBrowser, getBrowserCapabilities, logBrowserInfo } from '@/lib/browserDetection';
@@ -58,7 +59,12 @@ function App() {
   const [processedImages, setProcessedImages] = useState<ProcessedImage[]>([]);
   const [processing, dispatchProcessing] = useReducer(processingReducer, { isProcessing: false, progress: 0, imageName: '' });
   const [activeDialog, setActiveDialog] = useState<ActiveDialog>(null);
+  const [errorMessages, setErrorMessages] = useState<string[]>([]);
   const imageUploadRef = useRef<ImageUploadRef>(null);
+  const reportError = useCallback((context: string, err: unknown) => {
+    console.error(context, err);
+    setErrorMessages(prev => [...prev, `${context}: ${err instanceof Error ? err.message : String(err)}`]);
+  }, []);
 
   const yieldToBrowser = useCallback(async () => {
     await new Promise<void>((resolve) => {
@@ -76,64 +82,11 @@ function App() {
     logBrowserInfo();
   }, []);
 
-  // Browser compatibility detection
-  useBrowserCompatibility();
-
-
-  // Use refs to track blob URLs for cleanup without causing effect re-runs
+  // Latest values for keyboard shortcuts and batch crop without re-subscribing.
   const processedImagesRef = useRef<ProcessedImage[]>([]);
-  const uploadedImagesRef = useRef<UploadedImage[]>([]);
-
-  // Keep refs in sync with state
   useEffect(() => {
     processedImagesRef.current = processedImages;
   }, [processedImages]);
-
-  useEffect(() => {
-    uploadedImagesRef.current = uploadedImages;
-  }, [uploadedImages]);
-
-  // Cleanup blob URLs ONLY when page unloads - NOT on every state change
-  // Use a flag to prevent cleanup during React StrictMode double-mount
-  const isUnmountingRef = useRef(false);
-
-  useEffect(() => {
-    const cleanupAllBlobUrls = () => {
-      // Clean up processed images using ref (current values at cleanup time)
-      processedImagesRef.current.forEach(img => {
-        if (img.originalUrl) {
-          try { URL.revokeObjectURL(img.originalUrl); } catch { /* ignore */ }
-        }
-        if (img.optimizedUrl) {
-          try { URL.revokeObjectURL(img.optimizedUrl); } catch { /* ignore */ }
-        }
-      });
-
-      // Clean up uploaded images using ref
-      uploadedImagesRef.current.forEach(img => {
-        if (img.preview) {
-          try { URL.revokeObjectURL(img.preview); } catch { /* ignore */ }
-        }
-      });
-    };
-
-    // Handle page unload (refresh, close tab, navigate away)
-    const handleBeforeUnload = () => {
-      isUnmountingRef.current = true;
-      cleanupAllBlobUrls();
-    };
-
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    window.addEventListener('pagehide', handleBeforeUnload);
-
-    // Cleanup only on ACTUAL page unload, not on StrictMode remount
-    return () => {
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-      window.removeEventListener('pagehide', handleBeforeUnload);
-      // DON'T cleanup URLs here - it causes issues with StrictMode
-      // URLs will be cleaned up on beforeunload/pagehide events instead
-    };
-  }, []); // Empty dependency array - only run on mount/unmount
 
   const [optimizationOptions, setOptimizationOptions] = useState<OptimizationOptions>(() => {
     // Browser-derived defaults.
@@ -197,7 +150,10 @@ function App() {
     if (uploadedImages.length === 0) return;
 
     dispatchProcessing({ type: 'START' });
+    // Free the previous run's blobs before dropping them, or every re-run leaks them.
+    processedImagesRef.current.forEach(img => ImageProcessor.cleanupProcessedImage(img));
     setProcessedImages([]);
+    setErrorMessages([]);
 
     try {
       // Use a ref-like pattern to accumulate results and update state correctly
@@ -220,20 +176,18 @@ function App() {
             }
           );
 
-          accumulatedImages.push(processedImage);
+          accumulatedImages.push({ ...processedImage, uploadId: uploadedImage.id });
           // Update state with a copy of the accumulated array to ensure React sees a new reference
           setProcessedImages([...accumulatedImages]);
           await yieldToBrowser();
         } catch (err) {
-          console.error(`Failed to process ${uploadedImage.file.name}:`, err);
+          reportError(uploadedImage.file.name, err);
         }
       }
-    } catch (err) {
-      console.error('Optimization failed:', err);
     } finally {
       dispatchProcessing({ type: 'FINISH' });
     }
-  }, [uploadedImages, optimizationOptions, yieldToBrowser]);
+  }, [uploadedImages, optimizationOptions, yieldToBrowser, reportError]);
 
   const handleDownloadAll = useCallback(() => {
     setActiveDialog('zip');
@@ -274,25 +228,21 @@ function App() {
         const first = processedImagesRef.current[0];
         if (first) {
           e.preventDefault();
-          void ImageProcessor.downloadFile(
-            first.optimizedFile,
-            ImageProcessor.getFinalFilename(first)
-          );
+          ImageProcessor.downloadFile(first.optimizedFile, ImageProcessor.getFinalFilename(first))
+            .catch(err => reportError('Download failed', err));
         }
       }
     };
 
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [activeDialog]);
+  }, [activeDialog, reportError]);
 
-  const handleZipDownload = useCallback(async (zipFilename: string) => {
-    try {
-      await ImageProcessor.downloadAsZip(processedImages, zipFilename);
-    } catch (err) {
-      console.error('ZIP download failed:', err);
-    }
-  }, [processedImages]);
+  // Errors propagate to ZipDownloadDialog, which shows them and stays open.
+  const handleZipDownload = useCallback(
+    (zipFilename: string) => ImageProcessor.downloadAsZip(processedImages, zipFilename),
+    [processedImages]
+  );
 
   const handleRenameImage = useCallback((id: string, newFilename: string) => {
     setProcessedImages(prev =>
@@ -310,9 +260,12 @@ function App() {
   }, [processedImages]);
 
   const handleDownloadImage = useCallback(async (image: ProcessedImage) => {
-    const finalFilename = ImageProcessor.getFinalFilename(image);
-    await ImageProcessor.downloadFile(image.optimizedFile, finalFilename);
-  }, []);
+    try {
+      await ImageProcessor.downloadFile(image.optimizedFile, ImageProcessor.getFinalFilename(image));
+    } catch (err) {
+      reportError('Download failed', err);
+    }
+  }, [reportError]);
 
   const handleRestoreOriginal = useCallback((imageId: string) => {
     setProcessedImages(prev =>
@@ -347,19 +300,16 @@ function App() {
     // Find the image to clean up its URLs
     const imageToRemove = processedImages.find(img => img.id === imageId);
     if (imageToRemove) {
-      // Clean up blob URLs to prevent memory leaks
       ImageProcessor.cleanupProcessedImage(imageToRemove);
-
-      // Also remove the corresponding uploaded image from ImageUpload component
-      const originalFileName = imageToRemove.originalFile.name;
-      imageUploadRef.current?.removeImageByName(originalFileName);
+      // By id, not name: names repeat across folders and change after a crop.
+      if (imageToRemove.uploadId) imageUploadRef.current?.removeImage(imageToRemove.uploadId);
     }
 
     // Remove from processed images state
     setProcessedImages(prev => prev.filter(img => img.id !== imageId));
   }, [processedImages]);
 
-  const handleCropImage = useCallback(async (imageId: string, croppedFile: File, croppedUrl: string) => {
+  const handleCropImage = useCallback(async (imageId: string, croppedFile: File) => {
     // Find the image to get its optimization options
     const imageToUpdate = processedImages.find(img => img.id === imageId);
     if (!imageToUpdate) return;
@@ -378,7 +328,6 @@ function App() {
       if (imageToUpdate.originalUrl) {
         URL.revokeObjectURL(imageToUpdate.originalUrl);
       }
-      URL.revokeObjectURL(croppedUrl);
 
       setProcessedImages(prev =>
         prev.map(img => {
@@ -402,7 +351,7 @@ function App() {
         })
       );
     } catch (error) {
-      console.error('Failed to re-optimize cropped image:', error);
+      reportError(`Crop of ${imageToUpdate.originalFile.name}`, error);
       // Revoke old URLs before replacing them with the fallback
       if (imageToUpdate.optimizedUrl) {
         URL.revokeObjectURL(imageToUpdate.optimizedUrl);
@@ -410,7 +359,6 @@ function App() {
       if (imageToUpdate.originalUrl) {
         URL.revokeObjectURL(imageToUpdate.originalUrl);
       }
-      URL.revokeObjectURL(croppedUrl);
 
       // Fallback: use the cropped image both as original and optimized. Create
       // two distinct blob URLs so cleanup can revoke each independently.
@@ -435,7 +383,7 @@ function App() {
         })
       );
     }
-  }, [processedImages, optimizationOptions]);
+  }, [processedImages, optimizationOptions, reportError]);
 
   const handleBatchCrop = useCallback(async (
     preset: SizePreset,
@@ -497,7 +445,7 @@ function App() {
           // Use styled crop with all effects
           croppedFile = await withTimeout(
             ImageProcessor.cropImageWithStyles(
-              imageToUpdate.optimizedFile,
+              imageToUpdate.originalFile,
               preset.width,
               preset.height,
               styleOptions
@@ -509,7 +457,7 @@ function App() {
           // Simple centered crop without styles
           croppedFile = await withTimeout(
             ImageProcessor.cropImageToSize(
-              imageToUpdate.optimizedFile,
+              imageToUpdate.originalFile,
               preset.width,
               preset.height
             ),
@@ -595,44 +543,14 @@ function App() {
   }, [optimizationOptions]);
 
   const handleResetProject = useCallback(() => {
-    // Clean up blob URLs from processed images to prevent memory leaks
-    processedImages.forEach(img => {
-      if (img.originalUrl) {
-        try { URL.revokeObjectURL(img.originalUrl); } catch { /* ignore */ }
-      }
-      if (img.optimizedUrl) {
-        try { URL.revokeObjectURL(img.optimizedUrl); } catch { /* ignore */ }
-      }
-    });
-
-    // Revoke blob URLs from uploaded images to prevent memory leaks
-    uploadedImages.forEach(img => {
-      if (img.preview) {
-        try { URL.revokeObjectURL(img.preview); } catch { /* ignore */ }
-      }
-    });
-
-    // Clear all uploaded and processed images immediately
+    processedImages.forEach(img => ImageProcessor.cleanupProcessedImage(img));
     setUploadedImages([]);
     setProcessedImages([]);
+    setErrorMessages([]);
     dispatchProcessing({ type: 'FINISH' });
-
-    // Reset the ImageUpload component (this will handle its own blob URL cleanup)
+    // ImageUpload revokes its own preview URLs.
     imageUploadRef.current?.resetUpload();
-
-    // Force garbage collection hint by clearing references
-    // Note: This doesn't guarantee immediate GC but helps the browser know these objects can be collected
-    if (typeof window !== 'undefined' && 'gc' in window) {
-      try {
-        const gcWindow = window as Window & { gc?: () => void };
-        gcWindow.gc?.();
-      } catch {
-        // gc not available, which is normal
-      }
-    }
-
-    // Keep optimization settings unchanged
-  }, [processedImages, uploadedImages]);
+  }, [processedImages]);
 
   return (
     <div className="min-h-screen bg-neutral-950 py-6 px-4">
@@ -652,7 +570,6 @@ function App() {
               <ImageUpload
                 ref={imageUploadRef}
                 onImagesChange={handleImagesUploaded}
-                onUploadComplete={() => { }}
                 onValidationError={handleValidationError}
                 maxFiles={10}
                 maxSize={50 * 1024 * 1024} // 50MB
@@ -679,6 +596,19 @@ function App() {
           <div className="space-y-4">
             <div className="bg-neutral-900 border border-neutral-800 rounded-lg p-4 space-y-3">
               <h2 className="text-sm font-medium text-white">Optimized Images</h2>
+
+              {errorMessages.length > 0 && (
+                <Alert variant="destructive" close onClose={() => setErrorMessages([])}>
+                  <AlertContent>
+                    <AlertTitle>{errorMessages.length === 1 ? 'Something failed' : `${errorMessages.length} things failed`}</AlertTitle>
+                    <AlertDescription>
+                      <ul className="list-disc pl-4 space-y-0.5">
+                        {errorMessages.map((msg, i) => <li key={i}>{msg}</li>)}
+                      </ul>
+                    </AlertDescription>
+                  </AlertContent>
+                </Alert>
+              )}
 
               {/* Action Buttons - Moved below text */}
               {processedImages.length > 0 && (

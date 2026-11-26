@@ -19,18 +19,21 @@ export default function ZipDownloadDialog({
   const [zipFilename, setZipFilename] = useState('optimized-images');
   const [isDownloading, setIsDownloading] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [error, setError] = useState<string | null>(null);
 
   const handleDownload = async () => {
     if (!zipFilename.trim()) return;
     
     setIsDownloading(true);
     setProgress(0);
+    setError(null);
     
     try {
       await onDownload(zipFilename.trim());
       onClose();
-    } catch (error) {
-      console.error('ZIP download failed:', error);
+    } catch (err) {
+      console.error('ZIP download failed:', err);
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsDownloading(false);
       setProgress(0);
@@ -93,6 +96,12 @@ export default function ZipDownloadDialog({
                 </div>
                 <Progress value={progress} className="w-full h-1 [&>div]:bg-emerald-600" />
               </div>
+            )}
+
+            {error && (
+              <p role="alert" className="text-xs text-red-400">
+                Could not save the ZIP: {error}
+              </p>
             )}
 
             {/* Actions */}

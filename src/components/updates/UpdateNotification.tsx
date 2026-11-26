@@ -143,26 +143,3 @@ export default function UpdateNotification({
     </div>
   );
 }
-
-// Hook for manual update checking
-export function useUpdateChecker() {
-  const { updateInfo, isChecking, checkNow } = useAutoUpdate({
-    enableAutoCheck: false // Disable auto-checking for manual hook
-  });
-
-  const performUpdate = async () => {
-    try {
-      await applyUpdate();
-    } catch (error) {
-      console.error('Update failed:', error);
-      throw error;
-    }
-  };
-
-  return {
-    isChecking,
-    updateInfo,
-    checkForUpdates: checkNow,
-    applyUpdate: performUpdate
-  };
-}

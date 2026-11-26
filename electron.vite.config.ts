@@ -35,6 +35,12 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'electron/preload/index.ts')
+        },
+        // Sandboxed preloads must be CommonJS. With "type": "module" electron-vite would emit index.mjs,
+        // which main never loads (it asks for index.js), leaving window.electronAPI undefined.
+        output: {
+          format: 'cjs',
+          entryFileNames: '[name].js'
         }
       }
     }

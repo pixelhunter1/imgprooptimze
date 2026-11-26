@@ -32,3 +32,6 @@ dist-electron/
 .env
 .env.local
 .env.*.local
+
+# Personal Claude Code settings
+.claude/settings.local.json

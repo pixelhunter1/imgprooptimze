@@ -135,79 +135,26 @@ export default function BatchRenameDialog({
   });
   const { mode, baseName, prefix, suffix, startNumber, customNames } = renameState;
 
+  const buildPattern = (): BatchRenamePattern => ({
+    // Numbered mode uses the base name as prefix.
+    prefix: mode === 'numbered' ? baseName.trim() : mode === 'custom' ? prefix : '',
+    suffix: mode === 'custom' ? suffix : '',
+    useNumbering: mode === 'numbered',
+    startNumber: mode === 'numbered' ? startNumber : 1,
+    originalName: mode === 'simple',
+    customNames: mode === 'individual' ? customNames : undefined,
+  });
+
   const handleApply = () => {
-    const pattern: BatchRenamePattern = {
-      prefix: mode === 'custom' ? prefix : '',
-      suffix: mode === 'custom' ? suffix : '',
-      useNumbering: mode === 'numbered',
-      startNumber: mode === 'numbered' ? startNumber : 1,
-      originalName: mode === 'simple',
-      customNames: mode === 'individual' ? customNames : undefined,
-    };
-
-    // For numbered mode, use baseName as prefix
-    if (mode === 'numbered') {
-      pattern.prefix = baseName;
-    }
-
-    onApply(pattern);
+    onApply(buildPattern());
     onClose();
-  };
-
-  const generatePreview = (): string[] => {
-    return images.slice(0, 3).map((image, index) => {
-      let newName = '';
-
-      if (mode === 'simple') {
-        // Simple mode: Keep original names unchanged
-        newName = image.originalFile.name.replace(/\.[^/.]+$/, '');
-      } else if (mode === 'numbered') {
-        // Numbered mode: Use prefix (baseName) + number (match ImageProcessor logic)
-        if (baseName.trim()) {
-          newName += baseName.trim();
-        }
-        const number = startNumber + index;
-        newName += `_${number.toString().padStart(3, '0')}`;
-      } else if (mode === 'individual') {
-        // Individual custom names mode
-        newName = customNames[index] || image.originalFile.name.replace(/\.[^/.]+$/, '');
-      } else {
-        // Custom mode: prefix + original name + suffix
-        const originalName = image.originalFile.name.replace(/\.[^/.]+$/, '');
-
-        if (prefix && suffix) {
-          // Both prefix and suffix: prefix + original name + suffix
-          newName = prefix + originalName + suffix;
-        } else if (prefix) {
-          // Only prefix: prefix + original name
-          newName = prefix + originalName;
-        } else if (suffix) {
-          // Only suffix: original name + suffix
-          newName = originalName + suffix;
-        } else {
-          // Neither prefix nor suffix: keep original name
-          newName = originalName;
-        }
-      }
-
-      // Fallback to original name if somehow empty (match ImageProcessor logic)
-      if (!newName) {
-        newName = image.originalFile.name.replace(/\.[^/.]+$/, '');
-      }
-
-      const extension = ImageProcessor.getExtensionFromFormat(image.format as 'webp' | 'jpeg' | 'png');
-      return `${newName}${extension}`;
-    });
   };
 
   if (!isOpen) return null;
 
-  // Debug: Log image URLs (only once)
-  if (images.length > 0) {
-    console.log('🔍 BatchRenameDialog - Images loaded:', images.length);
-  }
-
-  const previews = generatePreview();
+  // Same code path as the real rename and download, so the preview matches the saved file.
+  const previews = ImageProcessor.applyBatchRename(images.slice(0, 3), buildPattern())
+    .map(img => ImageProcessor.getFinalFilename(img));
 
   return (
     <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">

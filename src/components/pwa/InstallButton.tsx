@@ -59,7 +59,7 @@ export default function InstallButton() {
       }
 
       // Check for iOS standalone mode
-      if ((window.navigator as any).standalone === true) {
+      if ((window.navigator as Navigator & { standalone?: boolean }).standalone === true) {
         dispatch({ type: 'INSTALLED' });
         return;
       }

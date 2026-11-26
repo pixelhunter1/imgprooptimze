@@ -6,14 +6,13 @@ import ImageComparison from './ImageComparison';
 import Modal from '@/components/ui/modal';
 import { type ProcessedImage, ImageProcessor } from '@/lib/imageProcessor';
 import CropEditor from '@/components/crop/CropEditor';
-import { type CropArea } from '@/types/crop';
 
 interface ImagePreviewProps {
   processedImage: ProcessedImage;
   onDownload: (image: ProcessedImage) => void;
   onRename: (id: string, newFilename: string) => void;
   onRemove?: (id: string) => void;
-  onCrop?: (id: string, croppedFile: File, croppedUrl: string) => void;
+  onCrop?: (id: string, croppedFile: File) => void;
   onRestoreOriginal?: (id: string) => void;
   isProcessing?: boolean;
   processingProgress?: number;
@@ -37,18 +36,10 @@ export default function ImagePreview({
     node?.focus();
   }, []);
 
-  // Handle crop completion
   const handleCropComplete = useCallback(
-    (_cropArea: CropArea | null, croppedImageUrl: string, _outputSize?: { width: number; height: number }) => {
+    (croppedImage: Blob) => {
       if (!onCrop) return;
-
-      // Convert cropped image URL to File
-      const croppedFile = ImageProcessor.dataUrlToFile(
-        croppedImageUrl,
-        processedImage.optimizedFile.name
-      );
-
-      onCrop(processedImage.id, croppedFile, croppedImageUrl);
+      onCrop(processedImage.id, new File([croppedImage], processedImage.originalFile.name, { type: 'image/png' }));
       setShowCropEditor(false);
     },
     [onCrop, processedImage]
@@ -59,9 +50,9 @@ export default function ImagePreview({
     originalSize,
     optimizedSize,
     compressionRatio,
-    format,
     customFilename,
   } = processedImage;
+  const format = ImageProcessor.getFormatFromMimeType(processedImage.optimizedFile.type);
 
   // Get current display filename
   const getCurrentFilename = () => {
@@ -280,7 +271,7 @@ export default function ImagePreview({
                       ref={editInputRef}
                     />
                     <div className="px-2 py-1.5 text-xs text-neutral-500 bg-neutral-800 rounded">
-                      {ImageProcessor.getExtensionFromFormat(format as 'webp' | 'jpeg' | 'png')}
+                      {ImageProcessor.getExtensionFromFormat(format)}
                     </div>
                   </div>
                   <div className="flex gap-1.5">
@@ -314,7 +305,7 @@ export default function ImagePreview({
                 >
                   <Edit2 className="h-3 w-3 text-neutral-500 group-hover:text-emerald-500" />
                   <span className="flex-1 text-xs text-neutral-400 group-hover:text-neutral-300 truncate">
-                    {getCurrentFilename()}{ImageProcessor.getExtensionFromFormat(format as 'webp' | 'jpeg' | 'png')}
+                    {getCurrentFilename()}{ImageProcessor.getExtensionFromFormat(format)}
                   </span>
                 </div>
               )}
@@ -338,8 +329,7 @@ export default function ImagePreview({
       <CropEditor
         isOpen={showCropEditor}
         onClose={() => setShowCropEditor(false)}
-        imageUrl={processedImage.optimizedUrl}
-        imageName={processedImage.optimizedFile.name}
+        imageUrl={processedImage.originalUrl}
         onCropComplete={handleCropComplete}
       />
     </div>

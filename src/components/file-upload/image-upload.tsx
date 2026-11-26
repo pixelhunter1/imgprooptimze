@@ -1,8 +1,7 @@
 'use client';
 
-import { useCallback, useState, forwardRef, useImperativeHandle, useEffect, useRef } from 'react';
+import { useCallback, useState, forwardRef, useImperativeHandle, useRef } from 'react';
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from '@/components/ui/alert';
-import { Progress } from '@/components/ui/progress';
 import { CircleX, CloudUpload, ImageIcon, TriangleAlert, XIcon, AlertCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { ImageProcessor, type FileValidationResult } from '@/lib/imageProcessor';
@@ -22,13 +21,12 @@ interface ImageUploadProps {
   accept?: string;
   className?: string;
   onImagesChange?: (images: ImageFile[]) => void;
-  onUploadComplete?: (images: ImageFile[]) => void;
   onValidationError?: (errors: FileValidationResult[]) => void;
 }
 
 export interface ImageUploadRef {
   resetUpload: () => void;
-  removeImageByName: (fileName: string) => void;
+  removeImage: (id: string) => void;
   openFileDialog: () => void;
 }
 
@@ -38,7 +36,6 @@ const ImageUpload = forwardRef<ImageUploadRef, ImageUploadProps>(({
   accept = '.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp', // Restrict to allowed formats
   className,
   onImagesChange,
-  onUploadComplete,
   onValidationError,
 }, ref) => {
   const [images, setImages] = useState<ImageFile[]>([]);
@@ -46,81 +43,36 @@ const ImageUpload = forwardRef<ImageUploadRef, ImageUploadProps>(({
   const [errors, setErrors] = useState<string[]>([]);
   const [validationErrors, setValidationErrors] = useState<FileValidationResult[]>([]);
 
-  // Keep track of all blob URLs created for cleanup
-  const blobUrlsRef = useRef<Set<string>>(new Set());
   // Ref to the latest openFileDialog (defined later in this component) so
   // useImperativeHandle can expose it without a TDZ dependency.
   const openFileDialogRef = useRef<(() => void) | null>(null);
 
-  // Cleanup all blob URLs on page unload only (NOT on StrictMode remount)
-  useEffect(() => {
-    const cleanupBlobUrls = () => {
-      blobUrlsRef.current.forEach(url => {
-        try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
-      });
-      blobUrlsRef.current.clear();
-    };
+  const removeImage = useCallback((id: string) => {
+    const image = images.find(img => img.id === id);
+    if (!image) return;
+    URL.revokeObjectURL(image.preview);
+    const updatedImages = images.filter(img => img.id !== id);
+    setImages(updatedImages);
+    // The parent keeps its own list for "Optimize"; it must hear about removals too.
+    onImagesChange?.(updatedImages);
+  }, [images, onImagesChange]);
 
-    // Handle page unload (refresh, close tab)
-    const handleBeforeUnload = () => {
-      cleanupBlobUrls();
-    };
-
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    window.addEventListener('pagehide', handleBeforeUnload);
-
-    return () => {
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-      window.removeEventListener('pagehide', handleBeforeUnload);
-      // DON'T cleanup URLs here - it causes issues with React StrictMode
-      // URLs will be cleaned up on beforeunload/pagehide events instead
-    };
-  }, []);
-
-  // Expose reset and remove functions via ref
   useImperativeHandle(ref, () => ({
     resetUpload: () => {
-      // Clear all images and revoke object URLs
-      images.forEach(image => {
-        try { URL.revokeObjectURL(image.preview); } catch (e) { /* ignore */ }
-        blobUrlsRef.current.delete(image.preview);
-      });
-      // Also cleanup any tracked URLs that might have been orphaned
-      blobUrlsRef.current.forEach(url => {
-        try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
-      });
-      blobUrlsRef.current.clear();
-
+      images.forEach(image => URL.revokeObjectURL(image.preview));
       setImages([]);
       setErrors([]);
       setValidationErrors([]);
       setIsDragging(false);
-
-      // Notify parent that images have been cleared
       onImagesChange?.([]);
     },
-    removeImageByName: (fileName: string) => {
-      // Find and remove image by file name
-      const imageToRemove = images.find(img => img.file.name === fileName);
-      if (imageToRemove) {
-        // Clean up blob URL
-        try { URL.revokeObjectURL(imageToRemove.preview); } catch (e) { /* ignore */ }
-        blobUrlsRef.current.delete(imageToRemove.preview);
-
-        // Update state
-        const updatedImages = images.filter(img => img.file.name !== fileName);
-        setImages(updatedImages);
-
-        // Notify parent
-        onImagesChange?.(updatedImages);
-      }
-    },
+    removeImage,
     openFileDialog: () => {
       openFileDialogRef.current?.();
     }
-  }), [images, onImagesChange]);
+  }), [images, onImagesChange, removeImage]);
 
-  const validateFile = (file: File): string | null => {
+  const validateFile = (file: File, acceptedSoFar: number): string | null => {
     // Check if it's actually a file (not a directory)
     if (file.size === 0 && file.type === '') {
       return 'Folders are not supported. Please select image files only.';
@@ -138,7 +90,8 @@ const ImageUpload = forwardRef<ImageUploadRef, ImageUploadProps>(({
     }
 
     // Check file count limit
-    if (images.length >= maxFiles) {
+    // Count files accepted earlier in this same drop, not only the ones already listed.
+    if (images.length + acceptedSoFar >= maxFiles) {
       return `Maximum ${maxFiles} files allowed`;
     }
 
@@ -168,7 +121,7 @@ const ImageUpload = forwardRef<ImageUploadRef, ImageUploadProps>(({
 
       // Additional validation for size and count limits
       for (const file of batchValidation.validFiles) {
-        const error = validateFile(file);
+        const error = validateFile(file, newImages.length);
         if (error) {
           rejectedFiles.push({
             isValid: false,
@@ -189,16 +142,13 @@ const ImageUpload = forwardRef<ImageUploadRef, ImageUploadProps>(({
           continue;
         }
 
-        const previewUrl = URL.createObjectURL(file);
-        // Track the URL for cleanup
-        blobUrlsRef.current.add(previewUrl);
-
+        // Files are local: they are ready immediately, no upload step.
         const imageFile: ImageFile = {
-          id: `${Date.now()}-${Math.random()}`,
+          id: crypto.randomUUID(),
           file,
-          preview: previewUrl,
-          progress: 0,
-          status: 'uploading',
+          preview: URL.createObjectURL(file),
+          progress: 100,
+          status: 'completed',
         };
 
         newImages.push(imageFile);
@@ -227,55 +177,10 @@ const ImageUpload = forwardRef<ImageUploadRef, ImageUploadProps>(({
         const updatedImages = [...images, ...newImages];
         setImages(updatedImages);
         onImagesChange?.(updatedImages);
-
-        // Simulate upload progress
-        newImages.forEach((imageFile) => {
-          simulateUpload(imageFile);
-        });
       }
     },
     [images, maxSize, maxFiles, onImagesChange, onValidationError],
   );
-
-  const simulateUpload = (imageFile: ImageFile) => {
-    let progress = 0;
-    const interval = setInterval(() => {
-      progress += Math.random() * 20;
-      if (progress >= 100) {
-        progress = 100;
-        clearInterval(interval);
-
-        setImages((prev) => {
-          const updated = prev.map((img) =>
-            img.id === imageFile.id ? { ...img, progress: 100, status: 'completed' as const } : img,
-          );
-          onImagesChange?.(updated);
-          if (updated.every((img) => img.status === 'completed')) {
-            onUploadComplete?.(updated);
-          }
-          return updated;
-        });
-      } else {
-        setImages((prev) => {
-          const updated = prev.map((img) => (img.id === imageFile.id ? { ...img, progress } : img));
-          onImagesChange?.(updated);
-          return updated;
-        });
-      }
-    }, 100);
-  };
-
-  const removeImage = useCallback((id: string) => {
-    // Remove uploaded image
-    setImages((prev) => {
-      const image = prev.find((img) => img.id === id);
-      if (image) {
-        try { URL.revokeObjectURL(image.preview); } catch (e) { /* ignore */ }
-        blobUrlsRef.current.delete(image.preview);
-      }
-      return prev.filter((img) => img.id !== id);
-    });
-  }, []);
 
   const handleDragEnter = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -433,9 +338,6 @@ const ImageUpload = forwardRef<ImageUploadRef, ImageUploadProps>(({
                     <span className="text-[10px] text-neutral-500 shrink-0">
                       {formatBytes(imageFile.file.size)}
                     </span>
-                    {imageFile.status === 'uploading' && (
-                      <span className="text-[10px] text-neutral-500 shrink-0">{Math.round(imageFile.progress)}%</span>
-                    )}
                   </div>
                   <button
                     onClick={(e) => {
@@ -447,11 +349,6 @@ const ImageUpload = forwardRef<ImageUploadRef, ImageUploadProps>(({
                     <CircleX className="size-3.5" />
                   </button>
                 </div>
-
-                <Progress
-                  value={imageFile.progress}
-                  className={cn('h-1', '[&>div]:bg-emerald-600')}
-                />
               </div>
             </div>
           ))}
