@@ -4,7 +4,6 @@ import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { writeFile } from 'fs/promises'
 import sharp from 'sharp'
 import { createMenu } from './menu'
-import { initAutoUpdater } from './updater'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -360,7 +359,6 @@ app.whenReady().then(() => {
 
   createWindow()
   createMenu()
-  initAutoUpdater()
 
   app.on('activate', function () {
     // On macOS it's common to re-create a window in the app when the
