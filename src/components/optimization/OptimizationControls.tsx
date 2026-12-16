@@ -4,6 +4,8 @@ import { Slider, SliderThumb } from '@/components/ui/slider';
 import { Settings, Zap, AlertTriangle } from 'lucide-react';
 import { type OptimizationOptions } from '@/lib/imageProcessor';
 import { detectBrowser, getBrowserCapabilities } from '@/lib/browserDetection';
+import { PROFILES, applyProfile, type ProfileId } from '@/lib/optimizationProfiles';
+import '@/types/electron.d.ts';
 
 interface OptimizationControlsProps {
   options: OptimizationOptions;
@@ -67,6 +69,15 @@ export default function OptimizationControls({
 
   const resizeEnabled = options.maxWidthOrHeight !== undefined && options.maxWidthOrHeight !== null;
 
+  // Smart compression, sharpening, kernel and chroma run in the Sharp pipeline: desktop app only.
+  const isDesktop = typeof window !== 'undefined' && !!window.electronAPI;
+  const profile = PROFILES.find(p => p.id === (options.profile ?? 'custom')) ?? PROFILES[PROFILES.length - 1];
+  const lossy = options.format !== 'png' && !(options.format === 'webp' && options.losslessWebP);
+  // Changing by hand anything a profile decides turns the profile into Custom.
+  const custom = (patch: Partial<OptimizationOptions>) => onOptionsChange({ ...options, ...patch, profile: 'custom' });
+  const fieldClass = 'flex-1 px-3 py-2 text-sm rounded bg-neutral-800 text-neutral-300 border-none focus:outline-none focus:ring-1 focus:ring-emerald-600';
+  const checkboxClass = 'h-4 w-4 rounded bg-neutral-800 border-neutral-700 text-emerald-600 focus:ring-emerald-600 focus:ring-offset-0';
+
   return (
     <Card className="w-full">
       <CardContent className="p-4 space-y-4">
@@ -76,6 +87,23 @@ export default function OptimizationControls({
           <h3 className="text-sm font-medium text-white">Optimization Settings</h3>
         </div>
 
+        {/* Profile */}
+        <div className="space-y-2">
+          <label htmlFor="profile" className="text-xs uppercase tracking-wide text-neutral-400">Profile</label>
+          <select
+            id="profile"
+            value={profile.id}
+            onChange={(e) => {
+              const id = e.target.value as ProfileId;
+              onOptionsChange({ ...applyProfile(options, id), profile: id });
+            }}
+            className={`w-full ${fieldClass}`}
+          >
+            {PROFILES.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+          </select>
+          <p className="text-[10px] text-neutral-500">{profile.hint}</p>
+        </div>
+
         {/* Format Selection */}
         <div className="space-y-3">
           <span className="text-xs uppercase tracking-wide text-neutral-400">Output Format</span>
@@ -83,7 +111,12 @@ export default function OptimizationControls({
             {formatOptions.map((format) => (
               <button
                 key={format.value}
-                onClick={() => onOptionsChange({ ...options, format: format.value })}
+                onClick={() => onOptionsChange({
+                  ...options,
+                  format: format.value,
+                  // Lossless and Maximum Compression decide the format themselves.
+                  profile: profile.id === 'lossless' || profile.options.format ? 'custom' : options.profile,
+                })}
                 disabled={!format.supported}
                 className={`flex items-center justify-center gap-1.5 px-2 py-2 text-xs rounded ${
                   options.format === format.value
@@ -139,7 +172,7 @@ export default function OptimizationControls({
 
           <Slider
             value={[options.quality]}
-            onValueChange={([value]) => onOptionsChange({ ...options, quality: value })}
+            onValueChange={([value]) => custom({ quality: value })}
             min={0.1}
             max={1}
             step={0.05}
@@ -152,10 +185,7 @@ export default function OptimizationControls({
             {qualityPresets.map((preset) => (
               <button
                 key={preset.value}
-                onClick={() => onOptionsChange({
-                  ...options,
-                  quality: preset.value
-                })}
+                onClick={() => custom({ quality: preset.value })}
                 className={`px-2 py-1.5 text-[10px] rounded ${
                   Math.abs(options.quality - preset.value) < 0.05
                     ? 'bg-emerald-600 text-white'
@@ -166,6 +196,24 @@ export default function OptimizationControls({
               </button>
             ))}
           </div>
+
+          {isDesktop && lossy && (
+            <div className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                id="smart"
+                checked={options.smart === true}
+                onChange={(e) => custom({ smart: e.target.checked })}
+                className={`mt-0.5 ${checkboxClass}`}
+              />
+              <label htmlFor="smart" className="text-xs text-neutral-300 cursor-pointer">
+                Smart compression
+                <span className="block text-[10px] text-neutral-500">
+                  Measures each image and keeps the smallest file that still reaches this quality. Slower.
+                </span>
+              </label>
+            </div>
+          )}
 
           {/* Quality mapping info for 100% */}
           {options.quality >= 1.0 && options.format !== 'png' && (
@@ -225,6 +273,37 @@ export default function OptimizationControls({
                 Off by default. Enable this only if you want the output constrained to a maximum dimension.
               </p>
             )}
+
+            {resizeEnabled && isDesktop && (
+              <>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    id="sharpen"
+                    checked={options.sharpen !== false}
+                    onChange={(e) => custom({ sharpen: e.target.checked })}
+                    className={checkboxClass}
+                  />
+                  <label htmlFor="sharpen" className="text-xs text-neutral-300 cursor-pointer">
+                    Adaptive sharpening after resize
+                  </label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label htmlFor="resize-kernel" className="text-xs text-neutral-400">Resize filter</label>
+                  <select
+                    id="resize-kernel"
+                    value={options.resizeKernel ?? 'lanczos3'}
+                    onChange={(e) => custom({ resizeKernel: e.target.value as OptimizationOptions['resizeKernel'] })}
+                    className={fieldClass}
+                  >
+                    <option value="lanczos3">Lanczos 3 (sharpest)</option>
+                    <option value="lanczos2">Lanczos 2 (fewer halos)</option>
+                    <option value="mitchell">Mitchell (softest, no halos)</option>
+                    <option value="cubic">Bicubic</option>
+                  </select>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Max File Size */}
@@ -270,6 +349,23 @@ export default function OptimizationControls({
             </div>
           )}
 
+          {/* JPEG colour resolution */}
+          {options.format === 'jpeg' && isDesktop && (
+            <div className="flex items-center gap-2">
+              <label htmlFor="chroma" className="text-xs text-neutral-400">Colour detail</label>
+              <select
+                id="chroma"
+                value={options.chroma ?? 'auto'}
+                onChange={(e) => custom({ chroma: e.target.value as OptimizationOptions['chroma'] })}
+                className={fieldClass}
+              >
+                <option value="auto">Auto</option>
+                <option value="4:4:4">Full (4:4:4, best for coloured fabrics)</option>
+                <option value="4:2:0">Reduced (4:2:0, smaller)</option>
+              </select>
+            </div>
+          )}
+
           {/* Lossless WebP */}
           {options.format === 'webp' && (
             <div className="flex items-center gap-2">
@@ -277,7 +373,7 @@ export default function OptimizationControls({
                 type="checkbox"
                 id="losslessWebP"
                 checked={options.losslessWebP || false}
-                onChange={(e) => onOptionsChange({ ...options, losslessWebP: e.target.checked })}
+                onChange={(e) => custom({ losslessWebP: e.target.checked })}
                 className="h-4 w-4 rounded bg-neutral-800 border-neutral-700 text-emerald-600 focus:ring-emerald-600 focus:ring-offset-0"
               />
               <label htmlFor="losslessWebP" className="text-xs text-neutral-300 cursor-pointer">

@@ -60,7 +60,7 @@ function zoomPanReducer(state: ZoomPanState, action: ZoomPanAction): ZoomPanStat
             return {
                 ...state,
                 scale: action.scale,
-                position: action.scale === 1 ? { x: 0, y: 0 } : state.position,
+                position: action.scale <= 1 ? { x: 0, y: 0 } : state.position,
             };
         case 'RESET':
             return {
@@ -88,6 +88,32 @@ export default function ImageComparison({
     const { scale, position, isPanning } = zoomPan;
 
     const containerRef = useRef<HTMLDivElement>(null);
+
+    // True pixel zoom. `scale` multiplies the fitted size, so "100%" (one pixel of the exported file on one
+    // physical screen pixel) depends on the file's real size, the viewport and devicePixelRatio (2 on Retina).
+    const [natural, setNatural] = useState({ optimized: { w: 0, h: 0 }, original: { w: 0, h: 0 } });
+    const [viewport, setViewport] = useState({ w: 0, h: 0 });
+    useEffect(() => {
+        const el = containerRef.current;
+        if (!el) return;
+        const observer = new ResizeObserver(() => setViewport({ w: el.clientWidth, h: el.clientHeight }));
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, []);
+    const dpr = window.devicePixelRatio || 1;
+    const { w: fileW, h: fileH } = natural.optimized;
+    const fitScale = fileW && viewport.w ? Math.min(viewport.w / fileW, viewport.h / fileH) : 0;
+    const pixelZoom = fitScale ? scale * fitScale * dpr : 0; // 1 = 100%
+    const scaleForZoom = (zoom: number) => (fitScale ? zoom / (fitScale * dpr) : 1);
+    const minScale = Math.min(1, scaleForZoom(1));
+    const maxScale = Math.max(8, scaleForZoom(4));
+    // At 100%, 200%… show the file's pixels as they are: Chromium's smoothing would add blur of its own.
+    // In between (and when fitted) smoothing stays on, or pixels would be duplicated unevenly.
+    const sameSize = natural.original.w === fileW && natural.original.h === fileH;
+    const wholeZoom = pixelZoom >= 0.995 && Math.abs(pixelZoom - Math.round(pixelZoom)) < 0.005;
+    const pixelated = wholeZoom ? ('pixelated' as const) : undefined;
+    // Whole device pixels, or a 1:1 image lands between pixels and gets resampled.
+    const transform = `translate(${Math.round(position.x * dpr) / dpr}px, ${Math.round(position.y * dpr) / dpr}px) scale(${scale})`;
 
     // Slider Logic
     const handleSliderMove = useCallback((clientX: number) => {
@@ -165,12 +191,7 @@ export default function ImageComparison({
 
         const delta = -e.deltaY;
         const zoomFactor = 0.1;
-        const newScale = Math.min(Math.max(1, scale + (delta > 0 ? zoomFactor : -zoomFactor)), 8);
-
-        // Calculate zoom origin (optional, for now simple center zoom or just scale)
-        // For better UX, we should zoom towards mouse, but that requires more complex math with offsets.
-        // Let's stick to simple zoom for now, or maybe just update scale.
-        // If we want to zoom towards pointer, we need to adjust position as well.
+        const newScale = Math.min(Math.max(minScale, scale * (delta > 0 ? 1 + zoomFactor : 1 - zoomFactor)), maxScale);
 
         dispatch({ type: 'ZOOM', scale: newScale });
     };
@@ -194,14 +215,19 @@ export default function ImageComparison({
             <div
                 className="absolute inset-0 w-full h-full flex items-center justify-center pointer-events-none"
                 style={{
-                    transform: `translate(${position.x}px, ${position.y}px) scale(${scale})`,
+                    transform,
                     transition: isPanning ? 'none' : 'transform 0.1s ease-out'
                 }}
             >
                 <img
                     src={optimizedUrl}
                     alt="Imagem optimizada"
-                    className="max-w-full max-h-full object-contain"
+                    className="w-full h-full object-contain"
+                    style={{ imageRendering: pixelated }}
+                    onLoad={(e) => {
+                        const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
+                        setNatural(n => ({ ...n, optimized: { w, h } }));
+                    }}
                     draggable={false}
                 />
             </div>
@@ -219,14 +245,19 @@ export default function ImageComparison({
                 <div
                     className="absolute inset-0 w-full h-full flex items-center justify-center"
                     style={{
-                        transform: `translate(${position.x}px, ${position.y}px) scale(${scale})`,
+                        transform,
                         transition: isPanning ? 'none' : 'transform 0.1s ease-out'
                     }}
                 >
                     <img
                         src={originalUrl}
                         alt="Imagem original"
-                        className="max-w-full max-h-full object-contain"
+                        className="w-full h-full object-contain"
+                        style={{ imageRendering: sameSize ? pixelated : undefined }}
+                        onLoad={(e) => {
+                            const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
+                            setNatural(n => ({ ...n, original: { w, h } }));
+                        }}
                         draggable={false}
                     />
                 </div>
@@ -274,28 +305,43 @@ export default function ImageComparison({
                         variant="ghost"
                         size="icon"
                         className="h-8 w-8 text-white hover:bg-white/20 rounded-full"
-                        onClick={(e) => { e.stopPropagation(); dispatch({ type: 'ZOOM', scale: Math.max(1, scale - 0.5) }); }}
+                        onClick={(e) => { e.stopPropagation(); dispatch({ type: 'ZOOM', scale: Math.max(minScale, scale / 1.5) }); }}
                     >
                         <ZoomOut className="w-4 h-4" />
                     </Button>
-                    <span className="text-white text-xs font-medium w-12 text-center select-none">
-                        {Math.round(scale * 100)}%
+                    <span
+                        className="text-white text-xs font-medium w-12 text-center select-none"
+                        title={fileW ? `Exported file: ${fileW}×${fileH} px. 100% = one file pixel per screen pixel.` : undefined}
+                    >
+                        {pixelZoom ? `${Math.round(pixelZoom * 100)}%` : 'Fit'}
                     </span>
                     <Button
                         variant="ghost"
                         size="icon"
                         className="h-8 w-8 text-white hover:bg-white/20 rounded-full"
-                        onClick={(e) => { e.stopPropagation(); dispatch({ type: 'ZOOM', scale: Math.min(8, scale + 0.5) }); }}
+                        onClick={(e) => { e.stopPropagation(); dispatch({ type: 'ZOOM', scale: Math.min(maxScale, scale * 1.5) }); }}
                     >
                         <ZoomIn className="w-4 h-4" />
                     </Button>
                     <div className="w-px h-4 bg-white/20 mx-1" />
+                    {[1, 2].map(zoom => (
+                        <Button
+                            key={zoom}
+                            variant="ghost"
+                            size="sm"
+                            className={`h-8 px-2 text-xs text-white hover:bg-white/20 rounded-full ${Math.abs(pixelZoom - zoom) < 0.005 ? 'bg-white/20' : ''}`}
+                            onClick={(e) => { e.stopPropagation(); dispatch({ type: 'ZOOM', scale: scaleForZoom(zoom) }); }}
+                            title={`${zoom * 100}%: real pixels of the exported file`}
+                        >
+                            {zoom * 100}%
+                        </Button>
+                    ))}
                     <Button
                         variant="ghost"
                         size="icon"
                         className="h-8 w-8 text-white hover:bg-white/20 rounded-full"
                         onClick={(e) => { e.stopPropagation(); resetZoom(); }}
-                        title="Reset Zoom"
+                        title="Fit to window"
                     >
                         <RotateCcw className="w-3 h-3" />
                     </Button>

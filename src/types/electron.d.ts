@@ -1,3 +1,5 @@
+import type { EncodeOptions } from './optimization'
+
 export interface SaveResult {
   success: boolean
   filePath?: string
@@ -9,16 +11,7 @@ export interface ElectronOptimizationPayload {
   buffer: ArrayBuffer
   fileName: string
   mimeType: string
-  options: {
-    format: 'webp' | 'jpeg' | 'png' | 'avif'
-    quality: number
-    maxSizeMB?: number
-    maxWidthOrHeight?: number
-    preserveExif?: boolean
-    progressiveJpeg?: boolean
-    losslessWebP?: boolean
-    pngCompressionLevel?: number
-  }
+  options: EncodeOptions
 }
 
 export interface ElectronOptimizationResult {

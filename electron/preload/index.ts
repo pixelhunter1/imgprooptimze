@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import type { EncodeOptions } from '../../src/types/optimization.ts'
 
 // Expose protected methods that allow the renderer process to use
 // the ipcRenderer without exposing the entire object
@@ -17,16 +18,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     buffer: ArrayBuffer
     fileName: string
     mimeType: string
-    options: {
-      format: 'webp' | 'jpeg' | 'png' | 'avif'
-      quality: number
-      maxSizeMB?: number
-      maxWidthOrHeight?: number
-      preserveExif?: boolean
-      progressiveJpeg?: boolean
-      losslessWebP?: boolean
-      pngCompressionLevel?: number
-    }
+    options: EncodeOptions
   }): Promise<{ success: boolean; buffer?: ArrayBuffer; mimeType?: string; width?: number; height?: number; error?: string }> => {
     return ipcRenderer.invoke('optimize-image', payload)
   },

@@ -24,6 +24,7 @@ import { Alert, AlertContent, AlertDescription, AlertTitle } from '@/components/
 import OwnerNotice from '@/components/OwnerNotice';
 import { ImageProcessor, type OptimizationOptions, type ProcessedImage, type FileValidationResult } from '@/lib/imageProcessor';
 import { detectBrowser, getBrowserCapabilities, logBrowserInfo } from '@/lib/browserDetection';
+import { applyProfile } from '@/lib/optimizationProfiles';
 import { Package, Edit3, Trash2, Crop } from 'lucide-react';
 
 interface UploadedImage {
@@ -92,16 +93,16 @@ function App() {
     // Browser-derived defaults.
     const browser = detectBrowser();
     const caps = getBrowserCapabilities(browser);
-    const defaults: OptimizationOptions = {
+    const balanced = (options: OptimizationOptions): OptimizationOptions => ({ ...applyProfile(options, 'balanced'), profile: 'balanced' });
+    const defaults = balanced({
       format: caps.recommendedFormat,
-      quality: 0.85,
+      quality: 0.8,
       maxWidthOrHeight: undefined,
       preserveExif: false,
       progressiveJpeg: false,
-      losslessWebP: false,
       pngCompressionLevel: 6,
       maxSizeMB: undefined,
-    };
+    });
 
     // Restore last-used options from the previous session, if any.
     try {
@@ -114,7 +115,7 @@ function App() {
         : defaults.format;
       // Degrade gracefully if the saved format is no longer supported.
       const finalFormat = format === 'webp' && !caps.canUseWebP ? caps.recommendedFormat : format;
-      return {
+      const restored: OptimizationOptions = {
         ...defaults,
         ...saved,
         format: finalFormat,
@@ -123,6 +124,9 @@ function App() {
             ? saved.quality
             : defaults.quality,
       };
+      // Settings saved before profiles existed used the encoders' raw quality numbers, which no longer mean
+      // the same (see qualityScale.ts): start those users on Balanced once, keeping format, resize and limits.
+      return saved.profile ? restored : balanced(restored);
     } catch {
       return defaults;
     }

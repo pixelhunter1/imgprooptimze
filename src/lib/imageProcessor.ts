@@ -15,6 +15,9 @@ import { encode as encodeWebp } from '@jsquash/webp';
 import { encode as encodePng } from '@jsquash/png';
 import { optimise as optimisePng } from '@jsquash/oxipng';
 import { type CropArea } from '@/types/crop';
+import { type EncodeOptions } from '@/types/optimization';
+import { type ProfileId } from './optimizationProfiles';
+import { nativeQuality } from './qualityScale';
 import { drawFrame, type FrameStyle } from './drawFrame';
 import '@/types/electron.d.ts';
 import {
@@ -38,16 +41,9 @@ import {
 // Check if running in Electron
 const isElectron = typeof window !== 'undefined' && !!window.electronAPI;
 
-export interface OptimizationOptions {
-  format: 'webp' | 'jpeg' | 'png' | 'avif';
-  quality: number; // 0.1 to 1.0 (1.0 = maximum quality)
-  maxSizeMB?: number; // Optional file size limit - now configurable in UI
-  maxWidthOrHeight?: number; // Maximum dimension in pixels
-  preserveExif?: boolean; // Preserve EXIF metadata (camera, GPS, copyright)
-  progressiveJpeg?: boolean; // Create progressive JPEG (better web loading)
-  losslessWebP?: boolean; // Use lossless WebP compression
-  pngCompressionLevel?: number; // PNG compression level 0-9 (higher = smaller but slower)
+export interface OptimizationOptions extends EncodeOptions {
   cropArea?: CropArea; // Optional crop area to apply before optimization
+  profile?: ProfileId; // Selected optimization profile ('custom' once any setting is changed by hand)
 }
 
 // File validation types re-exported from dedicated module
@@ -119,20 +115,14 @@ export class ImageProcessor {
     await this.yieldToMainThread()
 
     const buffer = await file.arrayBuffer()
+    // cropArea and profile are renderer concerns: the crop is already applied to `file`.
+    const { cropArea: _cropArea, profile: _profile, ...encodeOptions } = options
+    void _cropArea; void _profile
     const result = await window.electronAPI.optimizeImage({
       buffer,
       fileName: file.name,
       mimeType: file.type,
-      options: {
-        format: options.format,
-        quality: options.quality,
-        maxSizeMB: options.maxSizeMB,
-        maxWidthOrHeight: options.maxWidthOrHeight,
-        preserveExif: options.preserveExif,
-        progressiveJpeg: options.progressiveJpeg,
-        losslessWebP: options.losslessWebP,
-        pngCompressionLevel: options.pngCompressionLevel,
-      }
+      options: encodeOptions,
     })
 
     if (!result.success || !result.buffer || !result.mimeType) {
@@ -507,9 +497,9 @@ export class ImageProcessor {
           if (onProgress) onProgress(20);
           currentProgress = 20;
 
-          // AVIF quality: jsquash uses 0-100 scale
+          // Slider → AVIF's own scale (see qualityScale.ts), same as the desktop build.
           // Speed: 0-10 (higher = faster but lower quality)
-          const avifQuality = Math.round(options.quality * 100);
+          const avifQuality = nativeQuality('avif', options.quality * 100);
           const speed = options.quality >= 0.9 ? 4 : 6; // Slower for high quality
 
           console.log(`🖼️ AVIF encoding: ${width}x${height}, quality: ${avifQuality}, speed: ${speed}`);
@@ -624,7 +614,8 @@ export class ImageProcessor {
     const imageData = ctx.getImageData(0, 0, width, height);
     if (onProgress) onProgress(45);
 
-    const quality = Math.max(1, Math.min(100, Math.round(options.quality * 100)));
+    // Slider → the encoder's own scale (see qualityScale.ts), same as the desktop build.
+    const quality = options.format === 'png' ? 100 : nativeQuality(options.format, options.quality * 100);
 
     let buffer: ArrayBuffer;
     if (options.format === 'jpeg') {

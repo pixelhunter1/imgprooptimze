@@ -2,14 +2,17 @@ import { app, BrowserWindow, shell, ipcMain, dialog } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { writeFile } from 'fs/promises'
-import sharp from 'sharp'
 import { createMenu } from './menu'
+import { encodeImage } from './imagePipeline.ts'
+import type { EncodeOptions } from '../../src/types/optimization.ts'
 
 let mainWindow: BrowserWindow | null = null
 
 const MAX_INPUT_BYTES = 500 * 1024 * 1024
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024 * 1024
 const ALLOWED_FORMATS = new Set(['webp', 'jpeg', 'png', 'avif'])
+const ALLOWED_KERNELS = new Set([undefined, 'lanczos3', 'lanczos2', 'mitchell', 'cubic'])
+const ALLOWED_CHROMA = new Set([undefined, 'auto', '4:4:4', '4:2:0'])
 
 function assertArrayBuffer(value: unknown, label: string, maxBytes: number): ArrayBuffer {
   if (!(value instanceof ArrayBuffer)) {
@@ -38,16 +41,7 @@ type OptimizeImageRequest = {
   buffer: ArrayBuffer
   fileName: string
   mimeType: string
-  options: {
-    format: 'webp' | 'jpeg' | 'png' | 'avif'
-    quality: number
-    maxSizeMB?: number
-    maxWidthOrHeight?: number
-    preserveExif?: boolean
-    progressiveJpeg?: boolean
-    losslessWebP?: boolean
-    pngCompressionLevel?: number
-  }
+  options: EncodeOptions
 }
 
 type OptimizeImageResponse = {
@@ -76,121 +70,6 @@ function getTargetMimeType(format: OptimizeImageRequest['options']['format']): s
     default:
       throw new Error(`Unsupported format: ${format}`)
   }
-}
-
-async function encodeWithSharp(
-  inputBuffer: Buffer,
-  options: OptimizeImageRequest['options']
-): Promise<{ data: Buffer; info: sharp.OutputInfo }> {
-  const metadata = await sharp(inputBuffer, { failOn: 'none', sequentialRead: true }).metadata()
-  const maxBytes = options.maxSizeMB ? Math.round(options.maxSizeMB * 1024 * 1024) : undefined
-  const baseQuality = Math.max(1, Math.min(100, Math.round(options.quality * 100)))
-  const candidateQualities = [baseQuality]
-  const canIterateQuality = options.format !== 'png' && !(options.format === 'webp' && options.losslessWebP)
-  const shouldResize = Boolean(
-    options.maxWidthOrHeight &&
-    metadata.width &&
-    metadata.height &&
-    (metadata.width > options.maxWidthOrHeight || metadata.height > options.maxWidthOrHeight)
-  )
-
-  // Only step the quality down to satisfy an explicit size target (maxSizeMB).
-  // We never degrade quality just to beat the original file size: when a
-  // same-format re-encode comes out larger, the renderer keeps the original
-  // bytes instead (see imageProcessor optimizeImage safeguard). This is what
-  // prevents the over-compression / visible quality loss.
-  if (maxBytes && canIterateQuality) {
-    let nextQuality = baseQuality - 8
-    while (nextQuality >= 35) {
-      candidateQualities.push(nextQuality)
-      nextQuality -= 8
-    }
-  }
-
-  let bestResult: { data: Buffer; info: sharp.OutputInfo } | null = null
-
-  for (const quality of candidateQualities) {
-    let pipeline = sharp(inputBuffer, { failOn: 'none', sequentialRead: true }).rotate()
-
-    if (options.format === 'jpeg' && metadata.hasAlpha) {
-      pipeline = pipeline.flatten({ background: '#ffffff' })
-    }
-
-    if (shouldResize && options.maxWidthOrHeight) {
-      pipeline = pipeline.resize({
-        width: options.maxWidthOrHeight,
-        height: options.maxWidthOrHeight,
-        fit: 'inside',
-        withoutEnlargement: true,
-        kernel: sharp.kernel.lanczos3
-      }).sharpen({ sigma: 0.6 })
-    }
-
-    if (options.preserveExif) {
-      pipeline = pipeline.withMetadata()
-    }
-
-    switch (options.format) {
-      case 'jpeg':
-        pipeline = pipeline.jpeg({
-          quality,
-          mozjpeg: true,
-          progressive: options.progressiveJpeg ?? true,
-          chromaSubsampling: quality >= 85 ? '4:4:4' : '4:2:0',
-          trellisQuantisation: true,
-          overshootDeringing: true,
-          optimiseScans: true
-        })
-        break
-      case 'webp':
-        pipeline = pipeline.webp({
-          quality: options.losslessWebP ? 100 : quality,
-          lossless: options.losslessWebP ?? false,
-          effort: 6,
-          alphaQuality: 100,
-          smartSubsample: true,
-          smartDeblock: quality < 85,
-          nearLossless: !options.losslessWebP && quality >= 85,
-          preset: metadata.hasAlpha ? 'picture' : 'photo'
-        })
-        break
-      case 'avif':
-        pipeline = pipeline.avif({
-          quality,
-          effort: quality >= 90 ? 8 : 6,
-          chromaSubsampling: quality >= 85 ? '4:4:4' : '4:2:0'
-        })
-        break
-      case 'png':
-        // Lossless, like the web build (jsquash PNG + oxipng) and as the UI promises: no palette quantisation.
-        pipeline = pipeline.png({
-          compressionLevel: options.pngCompressionLevel ?? 6,
-          progressive: false,
-          adaptiveFiltering: true
-        })
-        break
-    }
-
-    const result = await pipeline.toBuffer({ resolveWithObject: true })
-    if (!bestResult || result.data.byteLength < bestResult.data.byteLength) {
-      bestResult = result
-    }
-
-    if (!maxBytes) {
-      // No size target: honour exactly the quality the user asked for.
-      return result
-    }
-
-    if (result.data.byteLength <= maxBytes) {
-      return result
-    }
-  }
-
-  if (!bestResult) {
-    throw new Error('Failed to encode image')
-  }
-
-  return bestResult
 }
 
 function createWindow(): void {
@@ -323,8 +202,10 @@ ipcMain.handle('optimize-image', async (_event, payload: OptimizeImageRequest): 
     ) {
       throw new Error('maxWidthOrHeight out of range')
     }
-    const inputBuffer = Buffer.from(payload.buffer)
-    const result = await encodeWithSharp(inputBuffer, payload.options)
+    if (!ALLOWED_KERNELS.has(payload.options.resizeKernel) || !ALLOWED_CHROMA.has(payload.options.chroma)) {
+      throw new Error('Unsupported resize kernel or chroma mode')
+    }
+    const result = await encodeImage(Buffer.from(payload.buffer), payload.options)
 
     return {
       success: true,
